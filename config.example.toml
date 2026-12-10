@@ -1,0 +1,69 @@
+# omascribe Configuration
+# Location: ~/.config/omascribe/config.toml
+
+[api]
+# Primary mode: "streaming" (scribe_v3_live WebSocket, live captions + paste on release)
+# or "batch" (scribe_v3 REST after release, compact 320px HUD with no live captions).
+mode = "streaming"
+
+# When mode = "streaming", set batch_polish = true to also run a fast batch scribe_v3
+# pass on release (enables explicit secondary_language_codes + no_verbatim cleanup).
+batch_polish = false
+
+realtime_endpoint = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
+realtime_model_id = "scribe_v3_live"
+
+batch_endpoint = "https://api.elevenlabs.io/v1/speech-to-text"
+batch_model_id = "scribe_v3"
+
+# Primary language for batch mode ("eng", "ces", or "auto").
+# In streaming mode, leave realtime_language_code = "" for native mid-sentence code-switching.
+language_code = "eng"
+secondary_language_codes = ["ces"]
+realtime_language_code = ""
+
+# Batch cleanup flags
+no_verbatim = true
+tag_audio_events = false
+timestamps_granularity = "none"
+timeout_secs = 45
+commit_wait_secs = 2.0
+
+[keyring]
+# Lookup via: secret-tool lookup service <service> account <account>
+service = "elevenlabs"
+accounts = ["api-key", "api"]
+
+[audio]
+sample_rate = 16000
+channels = 1
+min_duration_ms = 250
+encode_opus = true
+# RMS dBFS threshold for voice activity detection (HUD breathing vs live wave)
+vad_threshold_db = -42.0
+
+[keyterms]
+# Keep <= 100 to stay below ElevenLabs' 20s minimum billing floor per request
+max_terms = 100
+project_roots = [
+  "~/personal/projects",
+  "~/personal/work",
+  "~/personal/learn",
+  "~/personal/university",
+]
+
+[ux]
+# Keep the N most recent failed recordings in ~/.local/state/omascribe/failed-audio/
+keep_failed_recordings = 20
+# Refresh ~/.local/state/omarchy/agents/usage/elevenlabs.json every 15 min + after dictation
+refresh_usage = true
+usage_refresh_secs = 900
+
+[text]
+# Strip stray hesitation fillers (uh, um, ehm, hmm) and cut-off stutters (w-, tr-) in addition to no_verbatim
+strip_fillers = true
+
+[fallback]
+enabled = true
+engine = "hex"
+hex_model = "parakeet_v3"

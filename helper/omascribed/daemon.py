@@ -1,0 +1,898 @@
+"""Persistent async daemon for omascribe (hud.sock + ctl.sock + 15-min usage refresh)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import math
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .audio import PipeWireCapture, VoiceAnalyzer, pcm16_duration_ms
+from .cleanup import clean_transcript
+from .config import (
+    detect_project,
+    ensure_private_dir,
+    language_chip_tag,
+    load_config,
+    resolve_keyterms,
+    runtime_dir,
+)
+from .elevenlabs import RealtimeScribeSession, transcribe_batch_pcm
+from .fallback import fallback_transcribe_hex, save_failed_pcm
+from .paste import paste_text
+from .usage import refresh_usage
+
+log = logging.getLogger(__name__)
+
+DEMO_WORDS: list[tuple[str, int, str | None]] = [
+    ("Can", 250, None),
+    ("you", 430, None),
+    ("check", 640, None),
+    ("the", 900, None),
+    ("cash", 1080, None),
+    ("flow", 1330, None),
+    ("forecast", 1620, None),
+    ("in", 2080, None),
+    ("FlowChart", 2260, "flow chart"),
+    ("and", 3050, None),
+    ("verify", 3260, None),
+    ("faktury", 3900, "fakturi"),
+    ("po", 4420, None),
+    ("splatnosti", 4620, "splatnost"),
+    ("against", 5500, None),
+    ("Caflou?", 5950, "Kaflu"),
+    ("Then", 6900, None),
+    ("draft", 7150, None),
+    ("a", 7420, None),
+    ("short", 7560, None),
+    ("reminder", 7850, None),
+    ("for", 8350, None),
+    ("the", 8520, None),
+    ("three", 8700, None),
+    ("overdue", 9000, None),
+    ("ones.", 9480, None),
+]
+DEMO_COMMITS: list[tuple[int, int]] = [(2750, 8), (3850, 11), (5350, 14), (6750, 16), (8300, 21), (10200, 26)]
+
+
+@dataclass
+class ActiveSession:
+    cfg: dict[str, Any]
+    mode: str
+    project_name: str | None
+    keyterms: list[str]
+    chip: str
+    started_monotonic: float
+    capture: PipeWireCapture
+    analyzer: VoiceAnalyzer
+    pcm_buffer: bytearray = field(default_factory=bytearray)
+    realtime: RealtimeScribeSession | None = None
+    pump_task: asyncio.Task[None] | None = None
+    committed_prefix: str = ""
+    committed: str = ""
+    partial: str = ""
+    realtime_failed: bool = False
+    paused: bool = False
+    pause_started_monotonic: float = 0.0
+    paused_total_secs: float = 0.0
+
+    def full_committed(self) -> str:
+        parts = [self.committed_prefix.strip(), self.committed.strip()]
+        return " ".join(p for p in parts if p).strip()
+
+    def elapsed_ms(self) -> int:
+        now = self.pause_started_monotonic if self.paused else time.monotonic()
+        return max(0, int((now - self.started_monotonic - self.paused_total_secs) * 1000))
+
+
+class OmascribeDaemon:
+    def __init__(self, rdir: Path | None = None) -> None:
+        self.rdir = ensure_private_dir(rdir or runtime_dir())
+        self.hud_sock_path = self.rdir / "hud.sock"
+        self.ctl_sock_path = self.rdir / "ctl.sock"
+        self.active_marker_path = self.rdir / "active"
+        self.hud_clients: set[asyncio.StreamWriter] = set()
+        self._lock = asyncio.Lock()
+        self._session: ActiveSession | None = None
+        self._phase: str = "idle"
+        self._demo_task: asyncio.Task[None] | None = None
+        self._hide_task: asyncio.Task[None] | None = None
+        self._last_frame: dict[str, Any] = self._make_idle_frame()
+        self._hud_server: asyncio.AbstractServer | None = None
+        self._ctl_server: asyncio.AbstractServer | None = None
+
+    def _make_idle_frame(self) -> dict[str, Any]:
+        return {
+            "t": "frame",
+            "v": 1,
+            "phase": "idle",
+            "shown": False,
+            "mode": "streaming",
+            "model": "scribe_v3_live",
+            "elapsed_ms": 0,
+            "fallback": False,
+            "pasted": False,
+            "chip": "",
+            "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.07] * 12},
+            "transcript": {"committed": "", "partial": ""},
+            "error": "",
+        }
+
+    def _broadcast_frame(self, frame: dict[str, Any]) -> None:
+        self._last_frame = frame
+        if not self.hud_clients:
+            return
+        raw = (json.dumps(frame, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        dead: list[asyncio.StreamWriter] = []
+        for writer in self.hud_clients:
+            if writer.is_closing():
+                dead.append(writer)
+                continue
+            try:
+                writer.write(raw)
+            except Exception:
+                dead.append(writer)
+        for writer in dead:
+            self.hud_clients.discard(writer)
+
+    def _set_active_marker(self, active: bool) -> None:
+        if active:
+            try:
+                self.active_marker_path.write_text("1\n", encoding="utf-8")
+            except OSError:
+                pass
+        else:
+            self.active_marker_path.unlink(missing_ok=True)
+
+    def _cancel_hide(self) -> None:
+        if self._hide_task and not self._hide_task.done():
+            self._hide_task.cancel()
+        self._hide_task = None
+
+    def _schedule_hide(self, delay_secs: float) -> None:
+        self._cancel_hide()
+
+        async def _hide() -> None:
+            try:
+                await asyncio.sleep(delay_secs)
+                if self._session is None:
+                    self._phase = "idle"
+                    self._broadcast_frame(self._make_idle_frame())
+            except asyncio.CancelledError:
+                pass
+
+        self._hide_task = asyncio.create_task(_hide())
+
+    async def start_dictation(self) -> dict[str, Any]:
+        async with self._lock:
+            if self._session is not None:
+                return {"ok": True, "phase": self._phase}
+            if self._demo_task and not self._demo_task.done():
+                self._demo_task.cancel()
+            self._cancel_hide()
+
+            cfg = load_config()
+            mode = str(cfg["api"].get("mode", "streaming")).lower()
+            if mode not in ("streaming", "batch"):
+                mode = "streaming"
+
+            project_name, project_dir = await asyncio.to_thread(detect_project, cfg)
+            resolved_project, keyterms = resolve_keyterms(cfg, project_name, project_dir)
+            lang_tag = language_chip_tag(cfg)
+            chip = f"{resolved_project} · {lang_tag}" if resolved_project else lang_tag
+
+            sample_rate = int(cfg["audio"].get("sample_rate", 16000))
+            channels = int(cfg["audio"].get("channels", 1))
+            vad_db = float(cfg["audio"].get("vad_threshold_db", -42.0))
+
+            capture = PipeWireCapture(sample_rate=sample_rate, channels=channels, chunk_ms=32)
+            await capture.start()
+            analyzer = VoiceAnalyzer(sample_rate=sample_rate, vad_threshold_db=vad_db)
+
+            sess = ActiveSession(
+                cfg=cfg,
+                mode=mode,
+                project_name=resolved_project,
+                keyterms=keyterms,
+                chip=chip,
+                started_monotonic=time.monotonic(),
+                capture=capture,
+                analyzer=analyzer,
+            )
+            self._session = sess
+            self._phase = "listening"
+            self._set_active_marker(True)
+
+            self._broadcast_frame(
+                {
+                    "t": "frame",
+                    "v": 1,
+                    "phase": "listening",
+                    "shown": True,
+                    "mode": mode,
+                    "model": cfg["api"].get("realtime_model_id" if mode == "streaming" else "batch_model_id"),
+                    "elapsed_ms": 0,
+                    "fallback": False,
+                    "pasted": False,
+                    "chip": chip,
+                    "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.07] * 12},
+                    "transcript": {"committed": "", "partial": ""},
+                    "error": "",
+                }
+            )
+
+            if mode == "streaming":
+                self._start_realtime_for(sess)
+
+            sess.pump_task = asyncio.create_task(self._audio_pump(sess))
+            return {"ok": True, "phase": "listening", "project": resolved_project, "keyterms": len(keyterms)}
+
+    def _start_realtime_for(self, sess: ActiveSession) -> None:
+        strip_fillers = bool(sess.cfg.get("text", {}).get("strip_fillers", True))
+
+        def _on_transcript(committed: str, partial: str) -> None:
+            if self._session is not sess or sess.paused:
+                return
+            sess.committed = clean_transcript(committed, enabled=strip_fillers)
+            sess.partial = clean_transcript(partial, enabled=strip_fillers)
+            frame = dict(self._last_frame)
+            frame["transcript"] = {"committed": sess.full_committed(), "partial": sess.partial}
+            frame["elapsed_ms"] = sess.elapsed_ms()
+            self._broadcast_frame(frame)
+
+        sess.realtime = RealtimeScribeSession(sess.cfg, sess.keyterms, on_update=_on_transcript)
+        asyncio.create_task(self._connect_realtime(sess))
+
+    async def _connect_realtime(self, sess: ActiveSession) -> None:
+        if not sess.realtime:
+            return
+        try:
+            await sess.realtime.start()
+        except Exception as exc:
+            log.warning("Realtime Scribe connect failed; will use batch/fallback on stop: %s", exc)
+            sess.realtime_failed = True
+            await sess.realtime.close()
+            sess.realtime = None
+
+    async def _audio_pump(self, sess: ActiveSession) -> None:
+        try:
+            while self._session is sess:
+                chunk = await sess.capture.read_chunk()
+                if not chunk:
+                    break
+                sess.pcm_buffer.extend(chunk)
+                af = sess.analyzer.analyze_pcm16(chunk)
+                if sess.realtime and not sess.realtime_failed:
+                    await sess.realtime.send_pcm(chunk)
+                elapsed_ms = sess.elapsed_ms()
+                self._broadcast_frame(
+                    {
+                        "t": "frame",
+                        "v": 1,
+                        "phase": "listening",
+                        "shown": True,
+                        "mode": sess.mode,
+                        "model": sess.cfg["api"].get(
+                            "realtime_model_id" if sess.mode == "streaming" else "batch_model_id"
+                        ),
+                        "elapsed_ms": elapsed_ms,
+                        "fallback": False,
+                        "pasted": False,
+                        "chip": sess.chip,
+                        "audio": {
+                            "rms_db": af.rms_db,
+                            "peak": af.peak,
+                            "env": af.env,
+                            "vad": af.vad,
+                            "bands": af.bands,
+                        },
+                        "transcript": {"committed": sess.full_committed(), "partial": sess.partial},
+                        "error": "",
+                    }
+                )
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            log.warning("Audio pump stopped: %s", exc)
+
+    async def cancel_dictation(self) -> dict[str, Any]:
+        async with self._lock:
+            sess = self._session
+            if sess is None:
+                self._set_active_marker(False)
+                return {"ok": True, "phase": self._phase}
+            self._session = None
+            self._set_active_marker(False)
+
+        await sess.capture.stop()
+        if sess.pump_task:
+            sess.pump_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await sess.pump_task
+        if sess.realtime is not None:
+            await sess.realtime.close()
+            sess.realtime = None
+
+        self._phase = "cancelled"
+        self._broadcast_frame(
+            {
+                "t": "frame",
+                "v": 1,
+                "phase": "cancelled",
+                "shown": True,
+                "mode": sess.mode,
+                "model": sess.cfg["api"].get("realtime_model_id", "scribe_v3_live"),
+                "elapsed_ms": sess.elapsed_ms(),
+                "fallback": False,
+                "pasted": False,
+                "chip": "Cancelled",
+                "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.0] * 12},
+                "transcript": {"committed": "", "partial": ""},
+                "error": "",
+            }
+        )
+        self._schedule_hide(0.35)
+        return {"ok": True, "phase": "cancelled"}
+
+    async def pause_dictation(self) -> dict[str, Any]:
+        async with self._lock:
+            sess = self._session
+            if sess is None:
+                return {"ok": True, "phase": self._phase}
+
+            if not sess.paused:
+                sess.paused = True
+                sess.pause_started_monotonic = time.monotonic()
+                await sess.capture.stop()
+                if sess.pump_task:
+                    sess.pump_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await sess.pump_task
+                    sess.pump_task = None
+
+                # Commit pre-pause speech and close WS so no credits burn or idle-timeout while paused.
+                if sess.realtime is not None:
+                    try:
+                        seg = await sess.realtime.finish()
+                        if seg:
+                            parts = [sess.committed_prefix.strip(), seg.strip()]
+                            sess.committed_prefix = " ".join(p for p in parts if p).strip()
+                    except Exception:
+                        pass
+                    sess.realtime = None
+                elif sess.committed or sess.partial:
+                    parts = [sess.committed_prefix.strip(), sess.committed.strip(), sess.partial.strip()]
+                    sess.committed_prefix = " ".join(p for p in parts if p).strip()
+
+                sess.committed = ""
+                sess.partial = ""
+                self._phase = "paused"
+                self._broadcast_frame(
+                    {
+                        "t": "frame",
+                        "v": 1,
+                        "phase": "paused",
+                        "shown": True,
+                        "mode": sess.mode,
+                        "model": sess.cfg["api"].get("realtime_model_id", "scribe_v3_live"),
+                        "elapsed_ms": sess.elapsed_ms(),
+                        "fallback": False,
+                        "pasted": False,
+                        "chip": "Paused · Alt+P",
+                        "audio": {
+                            "rms_db": -60.0,
+                            "peak": 0.0,
+                            "env": 0.0,
+                            "vad": False,
+                            "bands": [0.0] * 12,
+                        },
+                        "transcript": {"committed": sess.committed_prefix, "partial": ""},
+                        "error": "",
+                    }
+                )
+                return {"ok": True, "phase": "paused"}
+
+            # Resume from paused state
+            sess.paused_total_secs += max(0.0, time.monotonic() - sess.pause_started_monotonic)
+            sess.paused = False
+            sample_rate = int(sess.cfg["audio"].get("sample_rate", 16000))
+            channels = int(sess.cfg["audio"].get("channels", 1))
+            vad_db = float(sess.cfg["audio"].get("vad_threshold_db", -42.0))
+            sess.capture = PipeWireCapture(sample_rate=sample_rate, channels=channels, chunk_ms=32)
+            await sess.capture.start()
+            sess.analyzer = VoiceAnalyzer(sample_rate=sample_rate, vad_threshold_db=vad_db)
+            if sess.mode == "streaming" and not sess.realtime_failed:
+                self._start_realtime_for(sess)
+            sess.pump_task = asyncio.create_task(self._audio_pump(sess))
+            self._phase = "listening"
+            self._broadcast_frame(
+                {
+                    "t": "frame",
+                    "v": 1,
+                    "phase": "listening",
+                    "shown": True,
+                    "mode": sess.mode,
+                    "model": sess.cfg["api"].get(
+                        "realtime_model_id" if sess.mode == "streaming" else "batch_model_id"
+                    ),
+                    "elapsed_ms": sess.elapsed_ms(),
+                    "fallback": False,
+                    "pasted": False,
+                    "chip": sess.chip,
+                    "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.07] * 12},
+                    "transcript": {"committed": sess.committed_prefix, "partial": ""},
+                    "error": "",
+                }
+            )
+            return {"ok": True, "phase": "listening"}
+
+    async def stop_dictation(self, *, print_only: bool = False) -> dict[str, Any]:
+        async with self._lock:
+            sess = self._session
+            if sess is None:
+                self._set_active_marker(False)
+                return {"ok": True, "text": "", "fallback": False}
+            self._session = None
+            self._set_active_marker(False)
+
+        if not sess.paused:
+            await sess.capture.stop()
+            if sess.pump_task:
+                sess.pump_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await sess.pump_task
+
+        pcm_bytes = bytes(sess.pcm_buffer)
+        sample_rate = int(sess.cfg["audio"].get("sample_rate", 16000))
+        channels = int(sess.cfg["audio"].get("channels", 1))
+        min_ms = int(sess.cfg["audio"].get("min_duration_ms", 250))
+        duration_ms = pcm16_duration_ms(pcm_bytes, sample_rate=sample_rate, channels=channels)
+        elapsed_ms = sess.elapsed_ms()
+
+        if duration_ms < min_ms and not sess.committed_prefix:
+            if sess.realtime:
+                await sess.realtime.close()
+            self._phase = "idle"
+            self._broadcast_frame(self._make_idle_frame())
+            return {"ok": True, "text": "", "fallback": False}
+
+        self._phase = "transcribing"
+        self._broadcast_frame(
+            {
+                "t": "frame",
+                "v": 1,
+                "phase": "transcribing",
+                "shown": True,
+                "mode": sess.mode,
+                "model": sess.cfg["api"].get("batch_model_id", "scribe_v3"),
+                "elapsed_ms": elapsed_ms,
+                "fallback": False,
+                "pasted": False,
+                "chip": "Finalizing",
+                "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.0] * 12},
+                "transcript": {"committed": sess.full_committed(), "partial": sess.partial},
+                "error": "",
+            }
+        )
+
+        text = sess.committed_prefix.strip()
+        used_fallback = False
+        err_msg = ""
+
+        batch_polish = bool(sess.cfg["api"].get("batch_polish", False))
+        need_batch = sess.mode == "batch" or sess.realtime_failed or batch_polish
+        if sess.realtime is None and not text:
+            need_batch = True
+
+        if sess.realtime is not None:
+            try:
+                live_text = await sess.realtime.finish()
+                if sess.realtime.error:
+                    err_msg = sess.realtime.error
+                    need_batch = True
+                elif live_text:
+                    parts = [text, live_text.strip()]
+                    text = " ".join(p for p in parts if p).strip()
+            except Exception as exc:
+                err_msg = str(exc)
+                need_batch = True
+
+        if need_batch:
+            try:
+                batch_text = await asyncio.to_thread(transcribe_batch_pcm, sess.cfg, pcm_bytes, sess.keyterms)
+                if batch_text:
+                    text = batch_text
+                    err_msg = ""
+            except Exception as exc:
+                err_msg = str(exc)
+
+        if not text and err_msg:
+            saved_wav = save_failed_pcm(sess.cfg, pcm_bytes)
+            if saved_wav is not None:
+                fb_text = await asyncio.to_thread(fallback_transcribe_hex, sess.cfg, saved_wav)
+                if fb_text:
+                    text = fb_text
+                    used_fallback = True
+                    err_msg = ""
+
+        if err_msg and not text:
+            self._phase = "error"
+            self._broadcast_frame(
+                {
+                    "t": "frame",
+                    "v": 1,
+                    "phase": "error",
+                    "shown": True,
+                    "mode": sess.mode,
+                    "model": sess.cfg["api"].get("batch_model_id", "scribe_v3"),
+                    "elapsed_ms": elapsed_ms,
+                    "fallback": False,
+                    "pasted": False,
+                    "chip": "",
+                    "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.0] * 12},
+                    "transcript": {"committed": "", "partial": ""},
+                    "error": "ElevenLabs unreachable. Audio saved, run retry-last.",
+                }
+            )
+            self._schedule_hide(3.5)
+            return {"ok": False, "error": err_msg, "text": "", "fallback": False}
+
+        strip_fillers = bool(sess.cfg.get("text", {}).get("strip_fillers", True))
+        if text:
+            text = clean_transcript(text, enabled=strip_fillers)
+
+        if not text:
+            self._phase = "idle"
+            self._broadcast_frame(self._make_idle_frame())
+            return {"ok": True, "text": "", "fallback": False}
+
+        if not print_only:
+            await asyncio.to_thread(paste_text, text)
+
+        self._phase = "done"
+        self._broadcast_frame(
+            {
+                "t": "frame",
+                "v": 1,
+                "phase": "done",
+                "shown": True,
+                "mode": sess.mode,
+                "model": "parakeet_v3"
+                if used_fallback
+                else sess.cfg["api"].get("realtime_model_id", "scribe_v3_live"),
+                "elapsed_ms": elapsed_ms,
+                "fallback": used_fallback,
+                "pasted": True,
+                "chip": "Local · Parakeet v3" if used_fallback else "Pasted",
+                "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.0] * 12},
+                "transcript": {"committed": text, "partial": ""},
+                "error": "",
+            }
+        )
+        # Approved design: Done holds for 650 ms, then exits cleanly with no desktop notification.
+        self._schedule_hide(0.65 if not used_fallback else 1.4)
+
+        if sess.cfg["ux"].get("refresh_usage", True) and not used_fallback:
+            asyncio.create_task(self._refresh_usage_safe(sess.cfg, force=False))
+
+        return {"ok": True, "text": text, "fallback": used_fallback}
+
+    async def _refresh_usage_safe(
+        self, cfg: dict[str, Any] | None = None, *, force: bool = False
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(refresh_usage, cfg, force=force)
+        except Exception as exc:
+            log.debug("Usage refresh failed: %s", exc)
+            return {"ok": False, "error": str(exc)}
+
+    async def run_demo(self, state: str = "auto") -> None:
+        if self._demo_task and not self._demo_task.done():
+            self._demo_task.cancel()
+        self._cancel_hide()
+
+        async def _sim() -> None:
+            try:
+                if state in ("error", "fallback", "done", "transcribing", "idle", "paused", "cancelled"):
+                    frame = self._make_idle_frame()
+                    frame["shown"] = True
+                    if state == "error":
+                        frame["phase"] = "error"
+                        frame["error"] = "ElevenLabs unreachable. Audio saved, run retry-last."
+                    elif state == "paused":
+                        frame["phase"] = "paused"
+                        frame["chip"] = "Paused · Alt+P"
+                        frame["transcript"]["committed"] = (
+                            "Can you check the cash flow forecast in FlowChart?"
+                        )
+                    elif state == "cancelled":
+                        frame["phase"] = "cancelled"
+                        frame["chip"] = "Cancelled"
+                    elif state == "fallback":
+                        frame["phase"] = "done"
+                        frame["fallback"] = True
+                        frame["pasted"] = True
+                        frame["chip"] = "Local · Parakeet v3"
+                        frame["transcript"]["committed"] = (
+                            "Can you check the cash flow forecast in FlowChart?"
+                        )
+                    elif state == "done":
+                        frame["phase"] = "done"
+                        frame["pasted"] = True
+                        frame["chip"] = "Pasted"
+                        frame["transcript"]["committed"] = (
+                            "Can you check the cash flow forecast in FlowChart?"
+                        )
+                    elif state == "transcribing":
+                        frame["phase"] = "transcribing"
+                        frame["chip"] = "Finalizing"
+                        frame["transcript"]["committed"] = "Can you check the cash flow forecast in FlowChart"
+                        frame["transcript"]["partial"] = "and verify faktury po splatnosti"
+                    else:
+                        frame["phase"] = "listening"
+                        frame["chip"] = "flowchart · EN/CS"
+                    self._broadcast_frame(frame)
+                    await asyncio.sleep(3.5)
+                    self._broadcast_frame(self._make_idle_frame())
+                    return
+
+                # Full auto sequence mirroring sim.js (~12s)
+                t0 = time.monotonic()
+                while True:
+                    elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    if elapsed_ms < 1200:
+                        # Silent breathing
+                        self._broadcast_frame(
+                            {
+                                "t": "frame",
+                                "v": 1,
+                                "phase": "listening",
+                                "shown": True,
+                                "mode": "streaming",
+                                "model": "scribe_v3_live",
+                                "elapsed_ms": elapsed_ms,
+                                "fallback": False,
+                                "pasted": False,
+                                "chip": "flowchart · EN/CS",
+                                "audio": {
+                                    "rms_db": -55.0,
+                                    "peak": 0.05,
+                                    "env": 0.0,
+                                    "vad": False,
+                                    "bands": [0.07] * 12,
+                                },
+                                "transcript": {"committed": "", "partial": ""},
+                                "error": "",
+                            }
+                        )
+                    elif elapsed_ms < 11600:
+                        st = elapsed_ms - 1200
+                        committed_n = 0
+                        for cms, count in DEMO_COMMITS:
+                            if st >= cms:
+                                committed_n = count
+                        c_words: list[str] = []
+                        p_words: list[str] = []
+                        for idx, (word, wms, guess) in enumerate(DEMO_WORDS):
+                            if st < wms:
+                                break
+                            if idx < committed_n:
+                                c_words.append(word)
+                            else:
+                                shown_w = guess if (guess and st < wms + 520) else word
+                                p_words.append(shown_w)
+                        env = 0.55 + 0.35 * math.sin(st * 0.012) * math.sin(st * 0.005)
+                        bands = [
+                            round(
+                                max(0.05, min(1.0, env * (0.4 + 0.5 * abs(math.sin(st * 0.006 + i * 0.5))))),
+                                4,
+                            )
+                            for i in range(12)
+                        ]
+                        self._broadcast_frame(
+                            {
+                                "t": "frame",
+                                "v": 1,
+                                "phase": "listening",
+                                "shown": True,
+                                "mode": "streaming",
+                                "model": "scribe_v3_live",
+                                "elapsed_ms": elapsed_ms,
+                                "fallback": False,
+                                "pasted": False,
+                                "chip": "flowchart · EN/CS",
+                                "audio": {
+                                    "rms_db": -22.0,
+                                    "peak": 0.7,
+                                    "env": round(env, 3),
+                                    "vad": True,
+                                    "bands": bands,
+                                },
+                                "transcript": {"committed": " ".join(c_words), "partial": " ".join(p_words)},
+                                "error": "",
+                            }
+                        )
+                    elif elapsed_ms < 12400:
+                        full = " ".join(w[0] for w in DEMO_WORDS)
+                        self._broadcast_frame(
+                            {
+                                "t": "frame",
+                                "v": 1,
+                                "phase": "transcribing",
+                                "shown": True,
+                                "mode": "streaming",
+                                "model": "scribe_v3_live",
+                                "elapsed_ms": elapsed_ms,
+                                "fallback": False,
+                                "pasted": False,
+                                "chip": "Finalizing",
+                                "audio": {
+                                    "rms_db": -60.0,
+                                    "peak": 0.0,
+                                    "env": 0.0,
+                                    "vad": False,
+                                    "bands": [0.0] * 12,
+                                },
+                                "transcript": {"committed": full, "partial": ""},
+                                "error": "",
+                            }
+                        )
+                    elif elapsed_ms < 13100:
+                        full = " ".join(w[0] for w in DEMO_WORDS)
+                        self._broadcast_frame(
+                            {
+                                "t": "frame",
+                                "v": 1,
+                                "phase": "done",
+                                "shown": True,
+                                "mode": "streaming",
+                                "model": "scribe_v3_live",
+                                "elapsed_ms": elapsed_ms,
+                                "fallback": False,
+                                "pasted": True,
+                                "chip": "Pasted",
+                                "audio": {
+                                    "rms_db": -60.0,
+                                    "peak": 0.0,
+                                    "env": 0.0,
+                                    "vad": False,
+                                    "bands": [0.0] * 12,
+                                },
+                                "transcript": {"committed": full, "partial": ""},
+                                "error": "",
+                            }
+                        )
+                    else:
+                        self._broadcast_frame(self._make_idle_frame())
+                        break
+                    await asyncio.sleep(0.033)
+            except asyncio.CancelledError:
+                pass
+
+        self._demo_task = asyncio.create_task(_sim())
+
+    async def _handle_hud_client(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        self.hud_clients.add(writer)
+        try:
+            # Push current frame immediately on connect
+            writer.write((json.dumps(self._last_frame, separators=(",", ":")) + "\n").encode("utf-8"))
+            await writer.drain()
+            while not reader.at_eof():
+                line = await reader.readline()
+                if not line:
+                    break
+                with contextlib.suppress(Exception):
+                    msg = json.loads(line.decode("utf-8"))
+                    if msg.get("t") == "hello":
+                        writer.write(
+                            (json.dumps(self._last_frame, separators=(",", ":")) + "\n").encode("utf-8")
+                        )
+                        await writer.drain()
+        except Exception:
+            pass
+        finally:
+            self.hud_clients.discard(writer)
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+    async def _handle_ctl_client(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            line = await asyncio.wait_for(reader.readline(), timeout=5.0)
+            if not line:
+                return
+            req = json.loads(line.decode("utf-8"))
+            cmd = str(req.get("cmd") or "")
+            if cmd == "start":
+                resp = await self.start_dictation()
+            elif cmd == "stop":
+                resp = await self.stop_dictation(print_only=bool(req.get("print_only", False)))
+            elif cmd == "cancel":
+                resp = await self.cancel_dictation()
+            elif cmd == "pause":
+                resp = await self.pause_dictation()
+            elif cmd == "toggle":
+                if self._session is not None:
+                    resp = await self.stop_dictation(print_only=bool(req.get("print_only", False)))
+                else:
+                    resp = await self.start_dictation()
+            elif cmd == "status":
+                cfg = load_config()
+                resp = {
+                    "ok": True,
+                    "phase": self._phase,
+                    "hud_clients": len(self.hud_clients),
+                    "mode": cfg["api"].get("mode", "streaming"),
+                    "batch_polish": bool(cfg["api"].get("batch_polish", False)),
+                }
+            elif cmd == "demo":
+                await self.run_demo(str(req.get("state") or "auto"))
+                resp = {"ok": True}
+            elif cmd == "usage":
+                rec = await self._refresh_usage_safe(force=bool(req.get("force", True)))
+                resp = {"ok": True, "ready": rec.get("ready", False), "tierLabel": rec.get("tierLabel", "")}
+            else:
+                resp = {"ok": False, "error": f"Unknown command: {cmd}"}
+            writer.write((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+            await writer.drain()
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                writer.write((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+                await writer.drain()
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+    async def _usage_loop(self) -> None:
+        await asyncio.sleep(5)
+        while True:
+            cfg = load_config()
+            interval = max(60, int(cfg["ux"].get("usage_refresh_secs", 900)))
+            if cfg["ux"].get("refresh_usage", True):
+                await self._refresh_usage_safe(cfg, force=False)
+            await asyncio.sleep(interval)
+
+    async def serve(self) -> None:
+        for sock_path in (self.hud_sock_path, self.ctl_sock_path):
+            sock_path.unlink(missing_ok=True)
+        self._hud_server = await asyncio.start_unix_server(
+            self._handle_hud_client, path=str(self.hud_sock_path)
+        )
+        self._ctl_server = await asyncio.start_unix_server(
+            self._handle_ctl_client, path=str(self.ctl_sock_path)
+        )
+        self.hud_sock_path.chmod(0o600)
+        self.ctl_sock_path.chmod(0o600)
+        usage_task = asyncio.create_task(self._usage_loop())
+        log.info("omascribed listening on %s and %s", self.hud_sock_path, self.ctl_sock_path)
+        try:
+            async with self._hud_server, self._ctl_server:
+                await asyncio.gather(
+                    self._hud_server.serve_forever(),
+                    self._ctl_server.serve_forever(),
+                )
+        finally:
+            usage_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await usage_task
+            for sock_path in (self.hud_sock_path, self.ctl_sock_path, self.active_marker_path):
+                sock_path.unlink(missing_ok=True)
+
+
+async def run_daemon() -> None:
+    daemon = OmascribeDaemon()
+    await daemon.serve()

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "radimsem.omascribe",
+  "name": "omascribe",
+  "version": "0.1.0",
+  "author": "radimsem",
+  "license": "MIT",
+  "description": "Real-time ElevenLabs Scribe v3 voice dictation for Omarchy with a frequency-reactive voice ribbon HUD, per-project keyterms, local Hex fallback, and Agents panel credit tracking.",
+  "homepage": "https://github.com/radimsem/omascribe",
+  "kinds": ["service"],
+  "keepLoaded": true,
+  "entryPoints": {
+    "service": "ui/Service.qml"
+  }
+}

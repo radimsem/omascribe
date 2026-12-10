@@ -1,0 +1,85 @@
+# Global technical keyterms merged after per-project keyterms.
+# Keep total (project + base) <= 100 to stay below ElevenLabs' 20s billing floor.
+# One term per line; lines starting with # are ignored; max 50 chars per term.
+
+# Desktop / Linux / Omarchy
+Omarchy
+Hyprland
+Quickshell
+Wayland
+PipeWire
+Arch Linux
+Voxtype
+Hex
+Superwhisper
+omascribe
+omafind
+omaipaste
+omaone
+systemd
+GNOME Keyring
+Waybar
+Tailscale
+Ghostty
+Neovim
+tmux
+
+# AI / ML / Agents
+ElevenLabs
+Scribe
+Parakeet
+Whisper
+Soniox
+Antigravity
+Claude
+Codex
+Gemini
+OpenCode
+OpenRouter
+PyTorch
+CUDA
+Vulkan
+VRAM
+LoRA
+RAG
+MCP
+LLM
+RLHF
+embeddings
+tokenization
+diarization
+inference
+fine-tuning
+subagent
+
+# Software Engineering & Tooling
+TypeScript
+JavaScript
+Next.js
+React
+Python
+FastAPI
+Rust
+Cargo
+PostgreSQL
+SQLite
+Playwright
+Vitest
+Prisma
+Zod
+Docker
+Kubernetes
+GitHub
+GitLab
+OAuth
+JWT
+WebSocket
+REST API
+JSON
+TOML
+YAML
+SSH
+CLI
+mise
+pnpm
+uv

@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+REPO_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+VENV_DIR="${OMASCRIBE_VENV:-$HOME/.local/share/omascribe/venv}"
+VENV_PY="$VENV_DIR/bin/python"
+CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omascribe"
+SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+LOCAL_BIN="$HOME/.local/bin"
+
+usage() {
+  cat <<'EOF'
+Usage: omascribe <command> [args...]
+
+Commands:
+  setup                       Install uv venv, default config, systemd unit, and dictation adapter
+  uninstall [--purge]         Stop daemon and remove unit & dictation adapter symlink
+  status [--json]             Check daemon unit, sockets, active backend, and HUD clients
+  dictation <start|stop|toggle> [--print]
+                              Control dictation via the running omascribe daemon
+  retry-last [--print]        Retry the latest failed recording via batch scribe_v3
+  transcribe <file> [--print] Transcribe an audio file via batch scribe_v3
+  keyterms [--project <name>] Print active merged keyterms (project + base, capped <=100)
+  usage [--force] [--print]   Refresh ElevenLabs credit meter for Omarchy Agents panel
+  demo [auto|idle|live|transcribing|done|fallback|error]
+                              Drive the live Quickshell HUD with simulated telemetry
+EOF
+}
+
+cmd_setup() {
+  if ! command -v uv >/dev/null 2>&1; then
+    echo "omascribe: uv is required (sudo pacman -S uv)" >&2
+    exit 1
+  fi
+
+  mkdir -p "$VENV_DIR" "$CFG_DIR/projects" "$SYSTEMD_DIR" "$LOCAL_BIN"
+
+  echo "Syncing Python helper environment in $VENV_DIR..."
+  UV_PROJECT_ENVIRONMENT="$VENV_DIR" uv sync --project "$REPO_DIR/helper" --no-dev
+
+  # Migrate existing omarchy-elevenlabs config/keyterms if present and omascribe config doesn't exist yet
+  local legacy_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-elevenlabs"
+  if [[ ! -f "$CFG_DIR/config.toml" ]]; then
+    cp "$REPO_DIR/config.example.toml" "$CFG_DIR/config.toml"
+  fi
+  if [[ ! -f "$CFG_DIR/shortcuts.lua" ]]; then
+    cp "$REPO_DIR/shortcuts.example.lua" "$CFG_DIR/shortcuts.lua"
+  fi
+  if [[ ! -f "$CFG_DIR/base.txt" ]]; then
+    if [[ -f "$legacy_cfg/base.txt" ]]; then
+      cp "$legacy_cfg/base.txt" "$CFG_DIR/base.txt"
+    else
+      cp "$REPO_DIR/base.example.txt" "$CFG_DIR/base.txt"
+    fi
+  fi
+  if [[ -d "$legacy_cfg/projects" ]]; then
+    for proj_file in "$legacy_cfg/projects"/*.txt; do
+      [[ -f "$proj_file" ]] || continue
+      local base
+      base=$(basename "$proj_file")
+      [[ -f "$CFG_DIR/projects/$base" ]] || cp "$proj_file" "$CFG_DIR/projects/$base"
+    done
+  fi
+
+  # Install both `omascribe` (required by Omarchy's o.dictation_installed() check)
+  # and the `omarchy-dictation-omascribe` adapter entrypoint on PATH.
+  ln -sfn "$REPO_DIR/bin/omascribe" "$LOCAL_BIN/omascribe"
+  cat > "$LOCAL_BIN/omarchy-dictation-omascribe" <<EOF
+#!/usr/bin/env bash
+exec "$REPO_DIR/bin/omascribe" dictation "\$@"
+EOF
+  chmod 755 "$LOCAL_BIN/omarchy-dictation-omascribe"
+
+  # Install and start user systemd daemon
+  cp "$REPO_DIR/systemd/omascribe.service" "$SYSTEMD_DIR/omascribe.service"
+  systemctl --user daemon-reload
+  systemctl --user enable --now omascribe.service
+
+  echo "omascribe setup complete."
+}
+
+cmd_uninstall() {
+  local purge=false
+  if [[ "${1:-}" == "--purge" ]]; then
+    purge=true
+  fi
+  systemctl --user disable --now omascribe.service 2>/dev/null || true
+  rm -f "$SYSTEMD_DIR/omascribe.service" "$LOCAL_BIN/omarchy-dictation-omascribe" "$LOCAL_BIN/omascribe"
+  systemctl --user daemon-reload 2>/dev/null || true
+  if [[ "$purge" == "true" ]]; then
+    rm -rf "$VENV_DIR"
+  fi
+  echo "omascribe uninstalled (config kept in $CFG_DIR)."
+}
+
+ensure_python() {
+  if [[ -x "$VENV_PY" ]]; then
+    echo "$VENV_PY"
+  else
+    echo "/usr/bin/python3"
+  fi
+}
+
+cmd="${1:-}"
+shift || true
+
+case "$cmd" in
+  setup) cmd_setup "$@" ;;
+  uninstall) cmd_uninstall "$@" ;;
+  status|dictation|retry-last|transcribe|keyterms|usage|demo)
+    py=$(ensure_python)
+    PYTHONPATH="$REPO_DIR/helper${PYTHONPATH:+:$PYTHONPATH}" exec "$py" -m omascribed.cli "$cmd" "$@"
+    ;;
+  -h|--help|"") usage ;;
+  *)
+    echo "Unknown command: $cmd" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
