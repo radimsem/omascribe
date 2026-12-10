@@ -114,7 +114,7 @@ def build_usage_record(
         )
 
     def _stale_from_prev() -> dict[str, Any]:
-        if prev and (prev.get("balance") or prev.get("limits")):
+        if prev and prev.get("limits"):
             return dict(prev)
         return base_record(ready=True)
 
@@ -144,34 +144,34 @@ def build_usage_record(
     used = max(0, int(sub.get("character_count") or 0))
     limit = max(0, int(sub.get("character_limit") or 0))
     remaining = max(0, limit - used)
+    used_ratio = round(min(1.0, used / limit), 4) if limit > 0 else 0.0
+    used_pct = used_ratio * 100.0
+    remaining_pct = max(0.0, 100.0 - used_pct)
 
     reset_unix = sub.get("next_character_count_reset_unix")
-    reset_label = ""
+    resets_at = ""
     if isinstance(reset_unix, (int, float)) and reset_unix > 0:
-        reset_dt = datetime.fromtimestamp(reset_unix, tz=UTC)
-        reset_label = f" · resets {reset_dt.strftime('%b %-d')}"
+        resets_at = datetime.fromtimestamp(reset_unix, tz=UTC).isoformat()
 
     account_name = (
-        f"{used:,} / {limit:,} credits used{reset_label}" if limit > 0 else f"{used:,} credits used"
-    )
-    balance = (
-        {
-            "remaining": remaining,
-            "funded": limit,
-            "spent": used,
-            "currency": "CR",
-            "estimated": False,
-        }
+        f"{remaining_pct:.1f}% left ({remaining:,} / {limit:,} credits) · {used_pct:.1f}% used"
         if limit > 0
-        else None
+        else f"{used:,} credits used"
     )
 
     return base_record(
         ready=True,
         tierLabel=tier,
         accountName=account_name,
-        limits=[],
-        balance=balance,
+        limits=[
+            {
+                "label": "Monthly",
+                "title": "Monthly",
+                "percent": used_ratio,
+                "resetsAt": resets_at,
+            }
+        ],
+        balance=None,
         limitsFetchedAt=now_ms,
         limitsStale=False,
     )

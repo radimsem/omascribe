@@ -9,7 +9,7 @@ from omascribed.config import DEFAULT_CONFIG
 from omascribed.usage import build_usage_record, write_usage_record
 
 
-def test_build_usage_record_formats_creator_balance_and_preserves_stale(
+def test_build_usage_record_formats_monthly_percentage_and_preserves_stale(
     tmp_path: Path,
     monkeypatch: object,
 ) -> None:
@@ -30,15 +30,10 @@ def test_build_usage_record_formats_creator_balance_and_preserves_stale(
     assert rec["ready"] is True
     assert rec["limitsStale"] is False
     assert rec["tierLabel"] == "Creator"
-    assert rec["limits"] == []
-    assert rec["balance"] == {
-        "remaining": 190000,
-        "funded": 200000,
-        "spent": 10000,
-        "currency": "CR",
-        "estimated": False,
-    }
-    assert "10,000 / 200,000 credits used" in rec["accountName"]
+    assert rec["balance"] is None
+    assert rec["limits"][0]["label"] == "Monthly"
+    assert rec["limits"][0]["percent"] == 0.05
+    assert "95.0% left (190,000 / 200,000 credits) · 5.0% used" == rec["accountName"]
     write_usage_record(rec, out)
 
     def _boom(_k: str) -> dict[str, object]:
@@ -47,4 +42,4 @@ def test_build_usage_record_formats_creator_balance_and_preserves_stale(
     stale = build_usage_record(DEFAULT_CONFIG, force=True, output_path=out, fetcher=_boom)
     assert stale["limitsStale"] is True
     assert stale["retryAdvised"] is True
-    assert stale["balance"]["remaining"] == 190000
+    assert stale["limits"][0]["percent"] == 0.05
