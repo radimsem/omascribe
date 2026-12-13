@@ -170,6 +170,8 @@ def cmd_demo(state: str) -> int:
     except Exception as exc:
         print(f"omascribe: {exc}", file=sys.stderr)
         return 1
+    if not resp.get("ok") and resp.get("error"):
+        print(f"omascribe: {resp['error']}", file=sys.stderr)
     return 0 if resp.get("ok") else 1
 
 

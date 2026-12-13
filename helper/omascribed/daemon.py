@@ -778,7 +778,9 @@ class OmascribeDaemon:
             log.debug("Usage refresh failed: %s", exc)
             return {"ok": False, "error": str(exc)}
 
-    async def run_demo(self, state: str = "auto") -> None:
+    async def run_demo(self, state: str = "auto") -> dict[str, Any]:
+        if self._session is not None or self._finalizing or self._phase != "idle":
+            return {"ok": False, "error": "dictation active"}
         if self._demo_task and not self._demo_task.done():
             self._demo_task.cancel()
         self._cancel_hide()
@@ -790,21 +792,27 @@ class OmascribeDaemon:
                     frame["shown"] = True
                     if state == "error":
                         frame["phase"] = "error"
-                        frame["error"] = "ElevenLabs unreachable. Audio saved, run retry-last."
+                        frame["error"] = format_error_text("network", audio_saved=True)
+                        frame["error_code"] = "network"
+                        frame["audio_saved"] = True
                     elif state == "paused":
                         frame["phase"] = "paused"
-                        frame["chip"] = "Paused · Alt+P"
+                        frame["chip"] = "Paused"
+                        frame["chip_code"] = "paused"
                         frame["transcript"]["committed"] = (
                             "Can you check the WebSocket handshake in omascribe?"
                         )
                     elif state == "cancelled":
                         frame["phase"] = "cancelled"
                         frame["chip"] = "Cancelled"
+                        frame["chip_code"] = "cancelled"
                     elif state == "fallback":
                         frame["phase"] = "done"
                         frame["fallback"] = True
                         frame["pasted"] = True
                         frame["chip"] = "Local · Parakeet v3"
+                        frame["chip_code"] = "fallback"
+                        frame["fallback_model"] = "Parakeet v3"
                         frame["transcript"]["committed"] = (
                             "Can you check the WebSocket handshake in omascribe?"
                         )
@@ -812,6 +820,7 @@ class OmascribeDaemon:
                         frame["phase"] = "done"
                         frame["pasted"] = True
                         frame["chip"] = "Pasted"
+                        frame["chip_code"] = "pasted"
                         frame["transcript"]["committed"] = (
                             "Can you check the WebSocket handshake in omascribe?"
                         )
@@ -964,6 +973,7 @@ class OmascribeDaemon:
                 pass
 
         self._demo_task = asyncio.create_task(_sim())
+        return {"ok": True}
 
     async def _handle_hud_client(
         self,
@@ -1030,8 +1040,7 @@ class OmascribeDaemon:
                     "batch_polish": bool(cfg["api"].get("batch_polish", False)),
                 }
             elif cmd == "demo":
-                await self.run_demo(str(req.get("state") or "auto"))
-                resp = {"ok": True}
+                resp = await self.run_demo(str(req.get("state") or "auto"))
             elif cmd == "usage":
                 rec = await self._refresh_usage_safe(force=bool(req.get("force", True)))
                 resp = {"ok": True, "ready": rec.get("ready", False), "tierLabel": rec.get("tierLabel", "")}

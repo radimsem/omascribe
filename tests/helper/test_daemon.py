@@ -190,3 +190,17 @@ def test_format_fallback_model_label() -> None:
     assert format_fallback_model_label({"fallback": {"hex_model": "parakeet_v3"}}) == "Parakeet v3"
     assert format_fallback_model_label({"fallback": {"hex_model": "whisper-large-v3"}}) == "Whisper Large v3"
     assert format_fallback_model_label({"fallback": {"hex_model": ""}}) == "Hex"
+
+
+async def test_run_demo_refused_while_dictation_active_or_non_idle(tmp_path: Path) -> None:
+    daemon = OmascribeDaemon(rdir=tmp_path)
+    daemon._phase = "listening"
+    resp = await daemon.run_demo("auto")
+    assert resp == {"ok": False, "error": "dictation active"}
+    assert daemon._demo_task is None
+
+    daemon._phase = "idle"
+    daemon._finalizing = True
+    resp2 = await daemon.run_demo("done")
+    assert resp2 == {"ok": False, "error": "dictation active"}
+    assert daemon._demo_task is None
