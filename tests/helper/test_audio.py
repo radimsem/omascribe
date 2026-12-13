@@ -47,3 +47,30 @@ def test_write_pcm16_wav_and_duration(tmp_path: Path) -> None:
         assert wf.getnchannels() == 1
         assert wf.getframerate() == 16000
         assert wf.getnframes() == 8000
+
+
+def _voice_pcm16(rms_db: float, secs: float = 2.0, f0: float = 140.0, rate: int = 16000) -> bytes:
+    t = np.arange(int(rate * secs), dtype=np.float64) / rate
+    sig = sum((1.0 / h**1.2) * np.sin(2.0 * math.pi * f0 * h * t) for h in range(1, 40) if f0 * h < 7000)
+    sig = sig * (0.5 + 0.5 * np.sin(2.0 * math.pi * 4.0 * t))
+    sig = sig / np.sqrt(np.mean(sig**2)) * 10 ** (rms_db / 20.0)
+    return (sig * 32767.0).astype(np.int16).tobytes()
+
+
+def _mean_speech_bands(rms_db: float) -> float:
+    analyzer = VoiceAnalyzer(sample_rate=16000)
+    pcm = _voice_pcm16(rms_db)
+    values = []
+    for i in range(0, len(pcm), 1024):
+        frame = analyzer.analyze_pcm16(pcm[i : i + 1024])
+        if frame.vad:
+            values.extend(frame.bands)
+    return float(np.mean(values))
+
+
+def test_quiet_microphone_speech_moves_ribbon_close_to_loud_speech() -> None:
+    quiet = _mean_speech_bands(-40.0)
+    loud = _mean_speech_bands(-24.0)
+    assert quiet > 0.25
+    assert quiet > 0.6 * loud
+    assert loud <= 1.0

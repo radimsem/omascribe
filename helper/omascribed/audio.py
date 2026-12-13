@@ -14,6 +14,16 @@ BAND_COUNT = 12
 MIN_VOICE_HZ = 80.0
 MAX_VOICE_HZ = 6000.0
 
+# Ribbon level calibration: normalized band values target AGC_TARGET at the recent speech peak.
+BAND_FLOOR_DB = -68.0
+BAND_SPAN_DB = 50.0
+SPECTRAL_TILT_DB = 24.0
+AGC_TARGET = 0.85
+AGC_MAX_GAIN = 4.0
+AGC_PEAK_FLOOR = 0.2
+AGC_INITIAL_PEAK = 0.35
+AGC_HALF_LIFE_SECS = 2.5
+
 
 @dataclass(slots=True)
 class AudioFrame:
@@ -48,9 +58,12 @@ class VoiceAnalyzer:
             if hi <= lo:
                 hi = min(len(self._freqs), lo + 1)
             self._bin_slices.append((lo, hi))
+        # Voice energy falls with frequency; lift upper bands so the high harmonic still moves.
+        self._tilt_db = np.linspace(0.0, SPECTRAL_TILT_DB, band_count).tolist()
         self._ring = np.zeros(fft_size, dtype=np.float32)
         self._env = 0.0
         self._vad_hold = 0
+        self._agc_peak = AGC_INITIAL_PEAK
 
     def analyze_pcm16(self, pcm_bytes: bytes) -> AudioFrame:
         if not pcm_bytes:
@@ -86,17 +99,24 @@ class VoiceAnalyzer:
             self._ring[-n:] = samples
 
         spectrum = np.abs(np.fft.rfft(self._ring * self._window)) / (self.fft_size * 0.25)
-        bands: list[float] = []
-        for lo, hi in self._bin_slices:
+        raw: list[float] = []
+        for idx, (lo, hi) in enumerate(self._bin_slices):
             energy = float(np.mean(spectrum[lo:hi])) if hi > lo else 0.0
-            band_db = 20.0 * math.log10(max(energy, 1e-6))
-            # Map -56 dB .. -12 dB to 0..1 with slight bass/treble balance
-            norm = max(0.0, min(1.0, (band_db + 56.0) / 44.0))
-            if not vad:
-                # Settle near the gentle breathing baseline (0.07) when silent
-                norm = 0.07
-            else:
-                norm = max(0.05, norm)
+            band_db = 20.0 * math.log10(max(energy, 1e-6)) + self._tilt_db[idx]
+            raw.append(max(0.0, min(1.0, (band_db - BAND_FLOOR_DB) / BAND_SPAN_DB)))
+
+        gain = 1.0
+        if vad:
+            # Speech level depends on the microphone, so normalize against a slowly decaying
+            # recent peak instead of absolute dBFS; quiet mics then move the ribbon like loud ones.
+            secs = n / float(self.sample_rate)
+            self._agc_peak = max(max(raw), self._agc_peak * math.pow(0.5, secs / AGC_HALF_LIFE_SECS))
+            gain = max(1.0, min(AGC_MAX_GAIN, AGC_TARGET / max(self._agc_peak, AGC_PEAK_FLOOR)))
+
+        bands: list[float] = []
+        for value in raw:
+            # Silence settles on the breathing baseline (0.07) drawn by the HUD.
+            norm = max(0.05, min(1.0, value * gain)) if vad else 0.07
             bands.append(round(norm, 4))
 
         return AudioFrame(
