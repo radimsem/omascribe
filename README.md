@@ -1,4 +1,8 @@
-# omascribe
+<p align="center">
+  <img src="assets/omascribe-logo.svg" width="112" height="112" alt="omascribe logo">
+</p>
+
+<h1 align="center">omascribe</h1>
 
 Real-time **ElevenLabs Scribe v3** voice dictation for **Omarchy 4**, featuring a click-through top-center frequency-reactive **voice ribbon HUD** (Quickshell/QtQuick), live multilingual streaming transcription (`scribe_v3_live`), opt-in per-project keyterms, local **Hex `parakeet_v3`** offline fallback, and **Omarchy Agents** credit balance tracking.
 
