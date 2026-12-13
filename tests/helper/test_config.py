@@ -10,6 +10,7 @@ from omascribed.config import (
     extract_project_keyterms,
     language_chip_tag,
     load_config,
+    repo_name,
     resolve_keyterms,
 )
 
@@ -83,3 +84,24 @@ def test_extract_project_keyterms_and_cache(tmp_path: Path) -> None:
         DEFAULT_CONFIG, "my-agent-repo", repo, cfg_dir=cfg_dir, cache_dir=cache_dir
     )
     assert "WorkflowRunner" not in default_merged
+
+
+def test_repo_name_uses_main_repository_for_linked_worktree(tmp_path: Path) -> None:
+    main = tmp_path / "projects" / "omascribe"
+    (main / ".git" / "worktrees" / "fadd32ed").mkdir(parents=True)
+    (main / ".git" / "worktrees" / "fadd32ed" / "commondir").write_text("../..\n", encoding="utf-8")
+    worktree = tmp_path / "worktrees" / "fadd32ed-f6debe46891159b9"
+    worktree.mkdir(parents=True)
+    (worktree / ".git").write_text(f"gitdir: {main / '.git' / 'worktrees' / 'fadd32ed'}\n", encoding="utf-8")
+
+    assert repo_name(worktree) == "omascribe"
+    assert repo_name(main) == "omascribe"
+
+
+def test_repo_name_falls_back_to_folder_without_commondir(tmp_path: Path) -> None:
+    sub = tmp_path / "parent" / "vendor-lib"
+    sub.mkdir(parents=True)
+    (tmp_path / "parent" / ".git" / "modules" / "vendor-lib").mkdir(parents=True)
+    (sub / ".git").write_text("gitdir: ../.git/modules/vendor-lib\n", encoding="utf-8")
+
+    assert repo_name(sub) == "vendor-lib"

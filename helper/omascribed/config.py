@@ -177,6 +177,26 @@ def _find_git_root(path: Path) -> Path | None:
     return None
 
 
+def repo_name(git_root: Path) -> str:
+    """Name a checkout after its main repository; a linked worktree folder is often a hash."""
+    dot_git = git_root / ".git"
+    if not dot_git.is_file():
+        return git_root.name
+    try:
+        line = dot_git.read_text(encoding="utf-8").strip()
+        if not line.startswith("gitdir:"):
+            return git_root.name
+        gitdir = (git_root / line.removeprefix("gitdir:").strip()).resolve()
+        commondir_file = gitdir / "commondir"
+        common = (gitdir / commondir_file.read_text(encoding="utf-8").strip()).resolve()
+    except OSError:
+        return git_root.name
+    # A bare common dir like repo.git has no checkout folder above it to name.
+    if common.name == ".git":
+        return common.parent.name
+    return common.name.removesuffix(".git") or git_root.name
+
+
 def detect_project(
     cfg: dict[str, Any],
     cfg_dir: Path | None = None,
@@ -217,7 +237,7 @@ def detect_project(
                     return project_name, root / project_name
             git_root = _find_git_root(cwd)
             if git_root and git_root != Path.home():
-                return git_root.name, git_root
+                return repo_name(git_root), git_root
 
     title = f"{win.get('title') or ''} {win.get('initialTitle') or ''}".lower()
     if title.strip():
