@@ -6,6 +6,20 @@
 
 Real-time **ElevenLabs Scribe v3** voice dictation for **Omarchy 4**, featuring a click-through top-center frequency-reactive **voice ribbon HUD** (Quickshell/QtQuick), live multilingual streaming transcription (`scribe_v3_live`), opt-in per-project keyterms, local **Hex `parakeet_v3`** offline fallback, and **Omarchy Agents** credit balance tracking.
 
+## How it looks
+
+<p align="center">
+  <img src="docs/screenshots/hud-demo.gif" width="760" alt="omascribe HUD under the Omarchy bar: the voice ribbon reacts to speech while live captions stream in, then the capsule confirms the paste">
+</p>
+
+The HUD sits under the bar, never takes focus, and lets clicks pass through. Captions stream in while you speak and settle as Scribe commits them.
+
+| Finalizing | Pasted | Paused |
+|---|---|---|
+| ![HUD finalizing the transcript](docs/screenshots/hud-transcribing.png) | ![HUD confirming the paste](docs/screenshots/hud-done.png) | ![HUD paused with the resume hint](docs/screenshots/hud-paused.png) |
+
+Run `omascribe demo` to play the same sequence on your own desktop and theme.
+
 ## Features
 
 - **Live Streaming (`scribe_v3_live`)** over WebSocket (~150 ms latency) with `commit_strategy = "manual"`, `no_verbatim = true`, a 200 ms end-of-dictation audio drain (preventing clipped final words and silent-tail hallucinations), live left-aligned captions, and instant universal paste on release.
