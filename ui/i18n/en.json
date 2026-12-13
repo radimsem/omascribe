@@ -1,0 +1,12 @@
+{
+  "chip.finalizing": "Finalizing",
+  "chip.pasted": "Pasted",
+  "chip.cancelled": "Cancelled",
+  "chip.paused": "Paused",
+  "chip.fallback": "Local · %1",
+  "error.auth": "ElevenLabs API key missing or rejected.",
+  "error.quota": "ElevenLabs quota or rate limit reached.",
+  "error.network": "ElevenLabs unreachable.",
+  "error.mic": "Microphone capture stopped unexpectedly.",
+  "error.saved_suffix": "%1 Audio saved, run retry-last."
+}

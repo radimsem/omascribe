@@ -8,20 +8,22 @@ _FILLER_WORDS = r"(?:uh+|um+|uhm+|erm+|ehm+|hmm+|hm+|mm+)"
 
 # Parenthetical filler wrapped in commas: "we should, um, check" -> "we should check"
 _PAREN_FILLER_RE = re.compile(
-    rf",\s*{_FILLER_WORDS}\s*,",
+    rf",\s*({_FILLER_WORDS})\s*,",
     re.IGNORECASE,
 )
 
 # Standalone vocal hesitation fillers (English + Czech)
 _FILLER_RE = re.compile(
-    rf"(?:(?<=^)|(?<=[\s(\[\u2014–])){_FILLER_WORDS}(?:[,.;:…]+)?(?=$|[\s)\].,;:!?])",
+    rf"(?:(?<=^)|(?<=[\s(\[\u2014–]))({_FILLER_WORDS})(?:[,.;:…]+)?(?=$|[\s)\].,;:!?])",
     re.IGNORECASE,
 )
 
 # Interrupted false-start word fragments ending in a trailing hyphen (e.g. "w- would", "tr- transcription").
-# Never matches real compound words like "push-to-talk" because those have a letter right after '-'.
+# Never matches real compound words ("push-to-talk") or suspended hyphens before conjunctions
+# ("pre- and post-processing", "Dvou- a tříleté").
 _STUTTER_FRAGMENT_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s(\[]))[A-Za-zÀ-ž]{1,5}-(?=$|\s)",
+    r"(?:(?<=^)|(?<=[\s(\[]))[A-Za-zÀ-ž]{1,5}-(?=(?:$|\s)(?!\s*(?:and|or|to|a|i|nebo|či|až)\b))",
+    re.IGNORECASE,
 )
 
 _SPACE_BEFORE_PUNCT_RE = re.compile(r"\s+([,.;:!?])")
@@ -31,14 +33,30 @@ _SENTENCE_START_PUNCT_RE = re.compile(r"([.!?]\s+)[,;:]+\s*")
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 
 
+def _is_all_caps_acronym(token: str) -> bool:
+    return len(token) >= 2 and token.isupper()
+
+
+def _replace_paren_filler(match: re.Match[str]) -> str:
+    if _is_all_caps_acronym(match.group(1)):
+        return match.group(0)
+    return " "
+
+
+def _replace_filler(match: re.Match[str]) -> str:
+    if _is_all_caps_acronym(match.group(1)):
+        return match.group(0)
+    return ""
+
+
 def clean_transcript(text: str, *, enabled: bool = True) -> str:
     """Remove hesitation fillers and cut-off stutter fragments while preserving real prose."""
     if not enabled or not text:
         return text.strip() if text else ""
 
     orig_starts_upper = bool(text.lstrip()) and text.lstrip()[0].isupper()
-    cleaned = _PAREN_FILLER_RE.sub(" ", text)
-    cleaned = _FILLER_RE.sub("", cleaned)
+    cleaned = _PAREN_FILLER_RE.sub(_replace_paren_filler, text)
+    cleaned = _FILLER_RE.sub(_replace_filler, cleaned)
     cleaned = _STUTTER_FRAGMENT_RE.sub("", cleaned)
     cleaned = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", cleaned)
     cleaned = _DUP_COMMA_RE.sub(",", cleaned)

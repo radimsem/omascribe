@@ -58,8 +58,9 @@ exec "$REPO_DIR/bin/omascribe" dictation "\$@"
 EOF
   chmod 755 "$LOCAL_BIN/omarchy-dictation-omascribe"
 
-  # Install and start user systemd daemon
-  cp "$REPO_DIR/systemd/omascribe.service" "$SYSTEMD_DIR/omascribe.service"
+  # Install and start user systemd daemon (honoring OMASCRIBE_VENV if customized)
+  sed "s|^ExecStart=.*|ExecStart=$VENV_PY -m omascribed|" \
+    "$REPO_DIR/systemd/omascribe.service" > "$SYSTEMD_DIR/omascribe.service"
   systemctl --user daemon-reload
   systemctl --user enable --now omascribe.service
 

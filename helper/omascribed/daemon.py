@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import math
+import signal
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +23,7 @@ from .config import (
     resolve_keyterms,
     runtime_dir,
 )
-from .elevenlabs import RealtimeScribeSession, transcribe_batch_pcm
+from .elevenlabs import RealtimeScribeSession, classify_error_kind, transcribe_batch_pcm
 from .fallback import fallback_transcribe_hex, save_failed_pcm
 from .paste import paste_text
 from .usage import refresh_usage
@@ -59,6 +60,33 @@ DEMO_WORDS: list[tuple[str, int, str | None]] = [
 DEMO_COMMITS: list[tuple[int, int]] = [(2650, 8), (3900, 12), (5650, 15), (7450, 21), (9200, 25)]
 
 
+MAX_HUD_CLIENT_BUFFER_BYTES = 64 * 1024
+
+
+def format_fallback_model_label(cfg: dict[str, Any]) -> str:
+    raw = str(cfg.get("fallback", {}).get("hex_model") or "").strip()
+    if not raw:
+        return "Hex"
+    parts = [p for p in raw.replace("-", "_").split("_") if p]
+    if not parts:
+        return "Hex"
+    formatted = [p if p.lower().startswith("v") and p[1:].isdigit() else p.capitalize() for p in parts]
+    return " ".join(formatted)
+
+
+def format_error_text(error_code: str, *, audio_saved: bool) -> str:
+    base_messages = {
+        "auth": "ElevenLabs API key missing or rejected.",
+        "quota": "ElevenLabs quota or rate limit reached.",
+        "mic": "Microphone capture stopped unexpectedly.",
+        "network": "ElevenLabs unreachable.",
+    }
+    base = base_messages.get(error_code, base_messages["network"])
+    if audio_saved:
+        return f"{base} Audio saved, run retry-last."
+    return base
+
+
 @dataclass
 class ActiveSession:
     cfg: dict[str, Any]
@@ -71,11 +99,13 @@ class ActiveSession:
     analyzer: VoiceAnalyzer
     pcm_buffer: bytearray = field(default_factory=bytearray)
     realtime: RealtimeScribeSession | None = None
+    connect_task: asyncio.Task[None] | None = None
     pump_task: asyncio.Task[None] | None = None
     committed_prefix: str = ""
     committed: str = ""
     partial: str = ""
     realtime_failed: bool = False
+    realtime_error_kind: str | None = None
     paused: bool = False
     draining: bool = False
     pause_started_monotonic: float = 0.0
@@ -99,6 +129,7 @@ class OmascribeDaemon:
         self.hud_clients: set[asyncio.StreamWriter] = set()
         self._lock = asyncio.Lock()
         self._session: ActiveSession | None = None
+        self._finalizing: bool = False
         self._phase: str = "idle"
         self._demo_task: asyncio.Task[None] | None = None
         self._hide_task: asyncio.Task[None] | None = None
@@ -118,9 +149,13 @@ class OmascribeDaemon:
             "fallback": False,
             "pasted": False,
             "chip": "",
+            "chip_code": "",
+            "fallback_model": "",
             "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.07] * 12},
             "transcript": {"committed": "", "partial": ""},
             "error": "",
+            "error_code": "",
+            "audio_saved": False,
         }
 
     def _broadcast_frame(self, frame: dict[str, Any]) -> None:
@@ -133,12 +168,22 @@ class OmascribeDaemon:
             if writer.is_closing():
                 dead.append(writer)
                 continue
+            transport = writer.transport
+            if transport is not None and transport.get_write_buffer_size() > MAX_HUD_CLIENT_BUFFER_BYTES:
+                log.warning(
+                    "Dropping slow HUD client (write buffer exceeded %d bytes)",
+                    MAX_HUD_CLIENT_BUFFER_BYTES,
+                )
+                dead.append(writer)
+                continue
             try:
                 writer.write(raw)
             except Exception:
                 dead.append(writer)
         for writer in dead:
             self.hud_clients.discard(writer)
+            with contextlib.suppress(Exception):
+                writer.close()
 
     def _set_active_marker(self, active: bool) -> None:
         if active:
@@ -170,7 +215,7 @@ class OmascribeDaemon:
 
     async def start_dictation(self) -> dict[str, Any]:
         async with self._lock:
-            if self._session is not None:
+            if self._session is not None or self._finalizing:
                 return {"ok": True, "phase": self._phase}
             if self._demo_task and not self._demo_task.done():
                 self._demo_task.cancel()
@@ -246,24 +291,40 @@ class OmascribeDaemon:
             self._broadcast_frame(frame)
 
         sess.realtime = RealtimeScribeSession(sess.cfg, sess.keyterms, on_update=_on_transcript)
-        asyncio.create_task(self._connect_realtime(sess))
+        sess.connect_task = asyncio.create_task(self._connect_realtime(sess))
 
     async def _connect_realtime(self, sess: ActiveSession) -> None:
-        if not sess.realtime:
+        rt = sess.realtime
+        if not rt:
             return
         try:
-            await sess.realtime.start()
+            await rt.start()
+        except asyncio.CancelledError:
+            await rt.close()
+            raise
         except Exception as exc:
             log.warning("Realtime Scribe connect failed; will use batch/fallback on stop: %s", exc)
             sess.realtime_failed = True
-            await sess.realtime.close()
-            sess.realtime = None
+            sess.realtime_error_kind = classify_error_kind(exc)
+            await rt.close()
+            if sess.realtime is rt:
+                sess.realtime = None
+
+    async def _stop_connect_task(self, sess: ActiveSession) -> None:
+        task = sess.connect_task
+        sess.connect_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
 
     async def _audio_pump(self, sess: ActiveSession) -> None:
         try:
             while self._session is sess or sess.draining:
                 chunk = await sess.capture.read_chunk()
                 if not chunk:
+                    if self._session is sess and not sess.paused and not sess.draining:
+                        await self._handle_capture_died(sess)
                     break
                 sess.pcm_buffer.extend(chunk)
                 af = sess.analyzer.analyze_pcm16(chunk)
@@ -284,6 +345,8 @@ class OmascribeDaemon:
                         "fallback": False,
                         "pasted": False,
                         "chip": sess.chip,
+                        "chip_code": "",
+                        "fallback_model": "",
                         "audio": {
                             "rms_db": af.rms_db,
                             "peak": af.peak,
@@ -293,12 +356,50 @@ class OmascribeDaemon:
                         },
                         "transcript": {"committed": sess.full_committed(), "partial": sess.partial},
                         "error": "",
+                        "error_code": "",
+                        "audio_saved": False,
                     }
                 )
         except asyncio.CancelledError:
             pass
         except Exception as exc:
             log.warning("Audio pump stopped: %s", exc)
+
+    async def _handle_capture_died(self, sess: ActiveSession) -> None:
+        async with self._lock:
+            if self._session is not sess:
+                return
+            self._session = None
+            self._set_active_marker(False)
+        log.warning("Microphone capture (pw-record) ended unexpectedly")
+        await self._stop_connect_task(sess)
+        if sess.realtime is not None:
+            await sess.realtime.close()
+            sess.realtime = None
+        await sess.capture.stop()
+        self._phase = "error"
+        self._broadcast_frame(
+            {
+                "t": "frame",
+                "v": 1,
+                "phase": "error",
+                "shown": True,
+                "mode": sess.mode,
+                "model": sess.cfg["api"].get("realtime_model_id", "scribe_v3_live"),
+                "elapsed_ms": sess.elapsed_ms(),
+                "fallback": False,
+                "pasted": False,
+                "chip": "",
+                "chip_code": "",
+                "fallback_model": "",
+                "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.0] * 12},
+                "transcript": {"committed": "", "partial": ""},
+                "error": format_error_text("mic", audio_saved=False),
+                "error_code": "mic",
+                "audio_saved": False,
+            }
+        )
+        self._schedule_hide(3.5)
 
     async def cancel_dictation(self) -> dict[str, Any]:
         async with self._lock:
@@ -310,6 +411,7 @@ class OmascribeDaemon:
             self._set_active_marker(False)
 
         await sess.capture.stop()
+        await self._stop_connect_task(sess)
         if sess.pump_task:
             sess.pump_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -331,9 +433,13 @@ class OmascribeDaemon:
                 "fallback": False,
                 "pasted": False,
                 "chip": "Cancelled",
+                "chip_code": "cancelled",
+                "fallback_model": "",
                 "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.0] * 12},
                 "transcript": {"committed": "", "partial": ""},
                 "error": "",
+                "error_code": "",
+                "audio_saved": False,
             }
         )
         self._schedule_hide(0.35)
@@ -352,6 +458,7 @@ class OmascribeDaemon:
                 sess.paused = True
                 sess.pause_started_monotonic = time.monotonic()
                 await sess.capture.stop()
+                await self._stop_connect_task(sess)
                 if sess.pump_task:
                     sess.pump_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -386,7 +493,9 @@ class OmascribeDaemon:
                         "elapsed_ms": sess.elapsed_ms(),
                         "fallback": False,
                         "pasted": False,
-                        "chip": "Paused · Alt+P",
+                        "chip": "Paused",
+                        "chip_code": "paused",
+                        "fallback_model": "",
                         "audio": {
                             "rms_db": -60.0,
                             "peak": 0.0,
@@ -396,6 +505,8 @@ class OmascribeDaemon:
                         },
                         "transcript": {"committed": sess.committed_prefix, "partial": ""},
                         "error": "",
+                        "error_code": "",
+                        "audio_saved": False,
                     }
                 )
                 return {"ok": True, "phase": "paused"}
@@ -443,9 +554,49 @@ class OmascribeDaemon:
             tail_drain_ms = max(0, int(sess.cfg["audio"].get("tail_drain_ms", 200)))
             if not sess.paused and sess.pump_task and tail_drain_ms > 0:
                 sess.draining = True
+            self._finalizing = True
             self._session = None
             self._set_active_marker(False)
 
+        try:
+            return await self._finalize_session(sess, tail_drain_ms=tail_drain_ms, print_only=print_only)
+        except Exception as exc:
+            log.exception("Unexpected error finalizing dictation: %s", exc)
+            err_code = classify_error_kind(exc)
+            self._phase = "error"
+            self._broadcast_frame(
+                {
+                    "t": "frame",
+                    "v": 1,
+                    "phase": "error",
+                    "shown": True,
+                    "mode": sess.mode,
+                    "model": sess.cfg["api"].get("batch_model_id", "scribe_v3"),
+                    "elapsed_ms": sess.elapsed_ms(),
+                    "fallback": False,
+                    "pasted": False,
+                    "chip": "",
+                    "chip_code": "",
+                    "fallback_model": "",
+                    "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.0] * 12},
+                    "transcript": {"committed": "", "partial": ""},
+                    "error": format_error_text(err_code, audio_saved=False),
+                    "error_code": err_code,
+                    "audio_saved": False,
+                }
+            )
+            self._schedule_hide(3.5)
+            return {"ok": False, "error": str(exc), "text": "", "fallback": False}
+        finally:
+            self._finalizing = False
+
+    async def _finalize_session(
+        self,
+        sess: ActiveSession,
+        *,
+        tail_drain_ms: int,
+        print_only: bool,
+    ) -> dict[str, Any]:
         if not sess.paused:
             if sess.draining:
                 await asyncio.sleep(tail_drain_ms / 1000.0)
@@ -455,6 +606,8 @@ class OmascribeDaemon:
                 sess.pump_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await sess.pump_task
+
+        await self._stop_connect_task(sess)
 
         pcm_bytes = bytes(sess.pcm_buffer)
         sample_rate = int(sess.cfg["audio"].get("sample_rate", 16000))
@@ -483,15 +636,20 @@ class OmascribeDaemon:
                 "fallback": False,
                 "pasted": False,
                 "chip": "Finalizing",
+                "chip_code": "finalizing",
+                "fallback_model": "",
                 "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.0] * 12},
                 "transcript": {"committed": sess.full_committed(), "partial": sess.partial},
                 "error": "",
+                "error_code": "",
+                "audio_saved": False,
             }
         )
 
         text = sess.committed_prefix.strip()
         used_fallback = False
         err_msg = ""
+        err_code = sess.realtime_error_kind or "network"
 
         batch_polish = bool(sess.cfg["api"].get("batch_polish", False))
         need_batch = sess.mode == "batch" or sess.realtime_failed or batch_polish
@@ -499,17 +657,24 @@ class OmascribeDaemon:
             need_batch = True
 
         if sess.realtime is not None:
-            try:
-                live_text = await sess.realtime.finish()
-                if sess.realtime.error:
-                    err_msg = sess.realtime.error
-                    need_batch = True
-                elif live_text:
-                    parts = [text, live_text.strip()]
-                    text = " ".join(p for p in parts if p).strip()
-            except Exception as exc:
-                err_msg = str(exc)
+            rt = sess.realtime
+            if not getattr(rt, "connected", True):
+                await rt.close()
                 need_batch = True
+            else:
+                try:
+                    live_text = await rt.finish()
+                    if rt.error:
+                        err_msg = rt.error
+                        err_code = getattr(rt, "error_kind", None) or classify_error_kind(rt.error)
+                        need_batch = True
+                    elif live_text:
+                        parts = [text, live_text.strip()]
+                        text = " ".join(p for p in parts if p).strip()
+                except Exception as exc:
+                    err_msg = str(exc)
+                    err_code = classify_error_kind(exc)
+                    need_batch = True
 
         if need_batch:
             try:
@@ -519,9 +684,12 @@ class OmascribeDaemon:
                     err_msg = ""
             except Exception as exc:
                 err_msg = str(exc)
+                err_code = classify_error_kind(exc)
 
+        saved_wav: Path | None = None
         if not text and err_msg:
-            saved_wav = save_failed_pcm(sess.cfg, pcm_bytes)
+            with contextlib.suppress(Exception):
+                saved_wav = save_failed_pcm(sess.cfg, pcm_bytes)
             if saved_wav is not None:
                 fb_text = await asyncio.to_thread(fallback_transcribe_hex, sess.cfg, saved_wav)
                 if fb_text:
@@ -530,6 +698,7 @@ class OmascribeDaemon:
                     err_msg = ""
 
         if err_msg and not text:
+            audio_saved = saved_wav is not None
             self._phase = "error"
             self._broadcast_frame(
                 {
@@ -543,9 +712,13 @@ class OmascribeDaemon:
                     "fallback": False,
                     "pasted": False,
                     "chip": "",
+                    "chip_code": "",
+                    "fallback_model": "",
                     "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.0] * 12},
                     "transcript": {"committed": "", "partial": ""},
-                    "error": "ElevenLabs unreachable. Audio saved, run retry-last.",
+                    "error": format_error_text(err_code, audio_saved=audio_saved),
+                    "error_code": err_code,
+                    "audio_saved": audio_saved,
                 }
             )
             self._schedule_hide(3.5)
@@ -563,6 +736,7 @@ class OmascribeDaemon:
         if not print_only:
             await asyncio.to_thread(paste_text, text)
 
+        fb_label = format_fallback_model_label(sess.cfg) if used_fallback else ""
         self._phase = "done"
         self._broadcast_frame(
             {
@@ -571,16 +745,20 @@ class OmascribeDaemon:
                 "phase": "done",
                 "shown": True,
                 "mode": sess.mode,
-                "model": "parakeet_v3"
+                "model": str(sess.cfg.get("fallback", {}).get("hex_model") or "hex")
                 if used_fallback
                 else sess.cfg["api"].get("realtime_model_id", "scribe_v3_live"),
                 "elapsed_ms": elapsed_ms,
                 "fallback": used_fallback,
                 "pasted": True,
-                "chip": "Local · Parakeet v3" if used_fallback else "Pasted",
+                "chip": f"Local · {fb_label}" if used_fallback else "Pasted",
+                "chip_code": "fallback" if used_fallback else "pasted",
+                "fallback_model": fb_label,
                 "audio": {"rms_db": -60.0, "peak": 0.0, "env": 0.0, "vad": False, "bands": [0.0] * 12},
                 "transcript": {"committed": text, "partial": ""},
                 "error": "",
+                "error_code": "",
+                "audio_saved": False,
             }
         )
         # Approved design: Done holds for 650 ms, then exits cleanly with no desktop notification.
@@ -836,7 +1014,9 @@ class OmascribeDaemon:
             elif cmd == "pause":
                 resp = await self.pause_dictation()
             elif cmd == "toggle":
-                if self._session is not None:
+                if self._finalizing:
+                    resp = {"ok": True, "phase": self._phase}
+                elif self._session is not None:
                     resp = await self.stop_dictation(print_only=bool(req.get("print_only", False)))
                 else:
                     resp = await self.start_dictation()
@@ -878,7 +1058,7 @@ class OmascribeDaemon:
             await asyncio.sleep(interval)
 
     async def serve(self) -> None:
-        for sock_path in (self.hud_sock_path, self.ctl_sock_path):
+        for sock_path in (self.hud_sock_path, self.ctl_sock_path, self.active_marker_path):
             sock_path.unlink(missing_ok=True)
         self._hud_server = await asyncio.start_unix_server(
             self._handle_hud_client, path=str(self.hud_sock_path)
@@ -888,14 +1068,18 @@ class OmascribeDaemon:
         )
         self.hud_sock_path.chmod(0o600)
         self.ctl_sock_path.chmod(0o600)
+
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(NotImplementedError):
+                loop.add_signal_handler(sig, stop_event.set)
+
         usage_task = asyncio.create_task(self._usage_loop())
         log.info("omascribed listening on %s and %s", self.hud_sock_path, self.ctl_sock_path)
         try:
             async with self._hud_server, self._ctl_server:
-                await asyncio.gather(
-                    self._hud_server.serve_forever(),
-                    self._ctl_server.serve_forever(),
-                )
+                await stop_event.wait()
         finally:
             usage_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

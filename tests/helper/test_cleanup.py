@@ -22,3 +22,9 @@ def test_strips_cutoff_stutter_fragments_but_preserves_compound_words() -> None:
 def test_can_be_disabled() -> None:
     raw = "Uh, w- would keep verbatim."
     assert clean_transcript(raw, enabled=False) == raw
+
+
+def test_preserves_suspended_hyphens_and_uppercase_acronyms() -> None:
+    assert clean_transcript("We run pre- and post-processing.") == "We run pre- and post-processing."
+    assert clean_transcript("Dvou- a tříleté smlouvy.") == "Dvou- a tříleté smlouvy."
+    assert clean_transcript("The HMM model converged.") == "The HMM model converged."

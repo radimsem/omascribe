@@ -16,6 +16,7 @@ from .config import load_config, lookup_api_key
 
 SUBSCRIPTION_URL = "https://api.elevenlabs.io/v1/user/subscription"
 MIN_REFRESH_SECS = 15
+MAX_SUBSCRIPTION_RESPONSE_BYTES = 256 * 1024
 
 
 def usage_output_path() -> Path:
@@ -82,7 +83,10 @@ def fetch_subscription(api_key: str) -> dict[str, Any]:
         headers={"xi-api-key": api_key, "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        raw = resp.read(MAX_SUBSCRIPTION_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_SUBSCRIPTION_RESPONSE_BYTES:
+            raise ValueError("ElevenLabs subscription response exceeded size limit")
+        return json.loads(raw.decode("utf-8"))
 
 
 def build_usage_record(
