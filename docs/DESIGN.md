@@ -1,6 +1,6 @@
 # omascribe Design Specification (Direction B — Voice Ribbon)
 
-Implements the approved design from `omarchy-elevenlabs-dictation-hud-approved-design.md` (`HudRibbon.dc.html` + `sim.js`).
+Design reference for the `ui/HudWindow.qml` top-center voice ribbon overlay.
 
 ## Placement & Surface
 * Layer-shell overlay (`WlrLayer.Overlay`, namespace `omarchy-dictation-hud`, `WlrKeyboardFocus.None`, empty click-through `mask: Region {}`).

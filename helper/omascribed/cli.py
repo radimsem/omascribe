@@ -85,19 +85,29 @@ def cmd_dictation(action: str, print_only: bool) -> int:
     return 0 if resp.get("ok") else 1
 
 
-def cmd_transcribe(audio_file: Path, *, print_only: bool, project: str | None) -> int:
+def _transcribe_audio_file(audio_file: Path, *, print_only: bool, project: str | None) -> tuple[int, str]:
     if not audio_file.is_file():
         print(f"Audio file not found: {audio_file}", file=sys.stderr)
-        return 1
+        return 1, ""
     cfg = load_config()
-    proj_name, proj_dir = (project, None) if project else detect_project(cfg)
+    proj_name, proj_dir = (project, _find_project_dir(cfg, project)) if project else detect_project(cfg)
     _, keyterms = resolve_keyterms(cfg, proj_name, proj_dir)
-    text = transcribe_batch_file(cfg, audio_file, keyterms)
+    try:
+        text = transcribe_batch_file(cfg, audio_file, keyterms)
+    except Exception as exc:
+        print(f"omascribe: {exc}", file=sys.stderr)
+        return 1, ""
     if print_only:
-        print(text)
+        if text:
+            print(text)
     elif text:
         paste_text(text)
-    return 0
+    return 0, text
+
+
+def cmd_transcribe(audio_file: Path, *, print_only: bool, project: str | None) -> int:
+    rc, _ = _transcribe_audio_file(audio_file, print_only=print_only, project=project)
+    return rc
 
 
 def cmd_retry_last(*, print_only: bool) -> int:
@@ -110,9 +120,13 @@ def cmd_retry_last(*, print_only: bool) -> int:
         print("No failed recordings saved.", file=sys.stderr)
         return 1
     latest = files[0]
-    rc = cmd_transcribe(latest, print_only=print_only, project=None)
-    if rc == 0:
+    rc, text = _transcribe_audio_file(latest, print_only=print_only, project=None)
+    if rc == 0 and text:
         latest.unlink(missing_ok=True)
+        return 0
+    if rc == 0 and not text:
+        print("omascribe: empty transcript; kept failed recording.", file=sys.stderr)
+        return 1
     return rc
 
 
@@ -156,6 +170,8 @@ def cmd_demo(state: str) -> int:
     except Exception as exc:
         print(f"omascribe: {exc}", file=sys.stderr)
         return 1
+    if not resp.get("ok") and resp.get("error"):
+        print(f"omascribe: {resp['error']}", file=sys.stderr)
     return 0 if resp.get("ok") else 1
 
 

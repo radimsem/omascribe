@@ -146,3 +146,54 @@ async def test_realtime_session_skips_commit_on_silent_tail_and_logs_rejection()
     assert final == ""
     assert sess.keyterms_rejected_reason == "too_many_terms"
     assert not any(m.get("commit") is True for m in fake_ws.sent)
+
+
+async def test_realtime_session_buffers_pre_connect_audio_and_replays() -> None:
+    fake_ws = FakeWebSocket(
+        [
+            {"message_type": "session_started"},
+            {"message_type": "committed_transcript", "text": "hello early"},
+        ]
+    )
+
+    async def fake_connect(url: str, **kwargs: Any) -> FakeWebSocket:
+        await asyncio.sleep(0.02)
+        return fake_ws
+
+    sess = RealtimeScribeSession(
+        DEFAULT_CONFIG,
+        [],
+        api_key="test-key",
+        connect_fn=fake_connect,
+    )
+    start_task = asyncio.create_task(sess.start())
+    # Send PCM before WebSocket connects -> must be buffered and replayed
+    await sess.send_pcm(b"\x01\x02" * 2048, has_speech=True)
+    await start_task
+    assert sess.connected is True
+    assert any(m.get("message_type") == "input_audio_chunk" for m in fake_ws.sent)
+    final = await sess.finish()
+    assert final == "hello early"
+
+
+async def test_realtime_session_close_during_connect_prevents_socket_leak() -> None:
+    fake_ws = FakeWebSocket([])
+    gate = asyncio.Event()
+
+    async def slow_connect(url: str, **kwargs: Any) -> FakeWebSocket:
+        await gate.wait()
+        return fake_ws
+
+    sess = RealtimeScribeSession(
+        DEFAULT_CONFIG,
+        [],
+        api_key="test-key",
+        connect_fn=slow_connect,
+    )
+    start_task = asyncio.create_task(sess.start())
+    await asyncio.sleep(0.01)
+    await sess.close()
+    gate.set()
+    await start_task
+    assert fake_ws.closed is True
+    assert sess.connected is False

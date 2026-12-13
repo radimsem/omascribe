@@ -24,6 +24,28 @@ from .config import lookup_api_key
 
 log = logging.getLogger(__name__)
 
+MAX_BATCH_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_PRE_CONNECT_BUFFER_BYTES = 160 * 1024  # ~5s @ 16kHz s16le mono
+
+
+class ElevenLabsError(RuntimeError):
+    """Structured ElevenLabs transcription error with a UI-friendly error kind."""
+
+    def __init__(self, message: str, *, kind: str = "network") -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+def classify_error_kind(exc: BaseException | str) -> str:
+    if isinstance(exc, ElevenLabsError):
+        return exc.kind
+    msg = str(exc).lower()
+    if any(tok in msg for tok in ("api key", "keyring", "secret-tool", "auth", "401", "403", "unauthorized")):
+        return "auth"
+    if any(tok in msg for tok in ("quota", "rate_limited", "rate limit", "429", "402", "credits")):
+        return "quota"
+    return "network"
+
 
 def build_realtime_url(cfg: dict[str, Any]) -> str:
     api = cfg["api"]
@@ -158,19 +180,23 @@ def transcribe_batch_file(
         )
         timeout = float(api_cfg.get("timeout_secs", 45))
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
+            raw = resp.read(MAX_BATCH_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_BATCH_RESPONSE_BYTES:
+                raise ElevenLabsError("ElevenLabs response exceeded size limit", kind="network")
+            payload = json.loads(raw.decode("utf-8"))
         return str(payload.get("text") or "").strip()
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
-            err_body = exc.read().decode("utf-8", errors="replace")[:200]
+            err_body = exc.read(4096).decode("utf-8", errors="replace")[:200]
             parsed = json.loads(err_body)
             detail = str(parsed.get("detail") or err_body)
         except Exception:
             detail = f"HTTP {exc.code}"
-        raise RuntimeError(f"ElevenLabs API error ({exc.code}): {detail}") from None
+        kind = "auth" if exc.code in (401, 403) else ("quota" if exc.code in (402, 429) else "network")
+        raise ElevenLabsError(f"ElevenLabs API error ({exc.code}): {detail}", kind=kind) from None
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"Network error: {exc.reason}") from None
+        raise ElevenLabsError(f"Network error: {exc.reason}", kind="network") from None
     finally:
         if delete_upload:
             upload_path.unlink(missing_ok=True)
@@ -231,13 +257,22 @@ class RealtimeScribeSession:
         self._session_started = asyncio.Event()
         self._commit_event = asyncio.Event()
         self._has_uncommitted_speech: bool = False
+        self._connected: bool = False
+        self._closed: bool = False
+        self._pre_connect_buf: list[tuple[bytes, bool]] = []
+        self._pre_connect_bytes: int = 0
         self.keyterms_accepted: int | None = None
         self.keyterms_rejected_reason: str | None = None
         self._error: str | None = None
+        self._error_kind: str | None = None
         self._sample_rate = int(cfg["audio"].get("sample_rate", 16000))
         self._send_buf = bytearray()
         # Batch PCM into ~96 ms chunks (~3072 bytes @ 16kHz s16 mono) for WebSocket efficiency
         self._ws_chunk_bytes = int(self._sample_rate * 2 * 0.096)
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
 
     @property
     def committed_text(self) -> str:
@@ -256,10 +291,21 @@ class RealtimeScribeSession:
     def error(self) -> str | None:
         return self._error
 
+    @property
+    def error_kind(self) -> str | None:
+        return self._error_kind
+
     async def start(self) -> None:
-        key = self._api_key or lookup_api_key(self.cfg)
+        if self._closed:
+            return
+        try:
+            key = self._api_key or lookup_api_key(self.cfg)
+        except Exception as exc:
+            self._error = str(exc)
+            self._error_kind = classify_error_kind(exc)
+            raise
         url = build_realtime_url(self.cfg)
-        self._ws = await asyncio.wait_for(
+        ws = await asyncio.wait_for(
             self._connect_fn(
                 url,
                 additional_headers={"xi-api-key": key},
@@ -269,11 +315,21 @@ class RealtimeScribeSession:
             ),
             timeout=8.0,
         )
+        if self._closed:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+            return
+        self._ws = ws
         self._recv_task = asyncio.create_task(self._recv_loop())
         try:
             await asyncio.wait_for(self._session_started.wait(), timeout=1.5)
         except TimeoutError:
             log.debug("Timed out waiting for session_started before sending keyterms")
+        if self._closed:
+            await self.close()
+            return
         if self.keyterms and self._ws and not self._error:
             await self._ws.send(
                 json.dumps(
@@ -283,9 +339,23 @@ class RealtimeScribeSession:
                     }
                 )
             )
+        self._connected = True
+        if self._pre_connect_buf and not self._closed and not self._error:
+            buffered = self._pre_connect_buf
+            self._pre_connect_buf = []
+            self._pre_connect_bytes = 0
+            for chunk, speech in buffered:
+                await self.send_pcm(chunk, has_speech=speech)
 
     async def send_pcm(self, pcm_bytes: bytes, *, has_speech: bool = True) -> None:
-        if not self._ws or self._error:
+        if self._closed or self._error or not pcm_bytes:
+            return
+        if not self._connected or not self._ws:
+            self._pre_connect_buf.append((pcm_bytes, has_speech))
+            self._pre_connect_bytes += len(pcm_bytes)
+            while self._pre_connect_bytes > MAX_PRE_CONNECT_BUFFER_BYTES and self._pre_connect_buf:
+                old_chunk, _ = self._pre_connect_buf.pop(0)
+                self._pre_connect_bytes -= len(old_chunk)
             return
         if has_speech:
             self._has_uncommitted_speech = True
@@ -311,7 +381,8 @@ class RealtimeScribeSession:
             self._error = f"WebSocket send failed: {exc}"
 
     async def finish(self) -> str:
-        if not self._ws:
+        if not self._ws or not self._connected:
+            await self.close()
             return self.full_text
         try:
             tail = bytes(self._send_buf)
@@ -330,6 +401,10 @@ class RealtimeScribeSession:
         return self.full_text
 
     async def close(self) -> None:
+        self._closed = True
+        self._connected = False
+        self._pre_connect_buf.clear()
+        self._pre_connect_bytes = 0
         ws = self._ws
         self._ws = None
         if ws is not None:
@@ -392,12 +467,19 @@ class RealtimeScribeSession:
                 ):
                     detail = str(msg.get("error") or msg.get("message") or mtype)
                     self._error = detail
+                    if mtype == "auth_error":
+                        self._error_kind = "auth"
+                    elif mtype in ("quota_exceeded", "rate_limited"):
+                        self._error_kind = "quota"
+                    else:
+                        self._error_kind = classify_error_kind(detail)
                     log.warning("ElevenLabs realtime error (%s): %s", mtype, detail)
                     self._commit_event.set()
                     break
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            if self._ws is not None:
+            if self._ws is not None and not self._closed:
                 self._error = f"WebSocket closed: {exc}"
+                self._error_kind = "network"
                 self._commit_event.set()

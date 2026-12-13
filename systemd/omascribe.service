@@ -1,6 +1,6 @@
 [Unit]
 Description=omascribe live ElevenLabs dictation daemon for Omarchy
-After=graphical-session.target pipewire.service network-online.target
+After=graphical-session.target pipewire.service
 PartOf=graphical-session.target
 
 [Service]

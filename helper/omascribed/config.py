@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -10,6 +11,8 @@ import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "api": {
@@ -112,7 +115,8 @@ def load_config(cfg_dir: Path | None = None) -> dict[str, Any]:
         with cfg_path.open("rb") as fh:
             user_cfg = tomllib.load(fh)
         return deep_merge(DEFAULT_CONFIG, user_cfg)
-    except Exception:
+    except Exception as exc:
+        log.warning("Failed to parse %s (%s); falling back to defaults", cfg_path, exc)
         return deep_merge(DEFAULT_CONFIG, {})
 
 

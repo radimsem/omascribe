@@ -55,14 +55,16 @@ omarchy plugin enable radimsem.omascribe
 
 Then run `bin/omascribe setup` and the last two install commands, followed by `omarchy-restart-shell`.
 
-### ElevenLabs logo in the Agents panel
+### Prerequisites
 
-The Agents panel reads provider icons from a system folder. Copy the bundled ones there:
+- **Required:** `uv` (Python environment), `pipewire` (`pw-record`), `libsecret` (`secret-tool`), `hyprctl`, and `wtype` / `wl-copy` (included in Omarchy).
+- **Optional:** `ffmpeg` (Opus compression for batch uploads) and `hex` (`hex-bin` from AUR) for offline fallback transcription when ElevenLabs is unreachable.
 
-```bash
-sudo cp assets/elevenlabs.svg assets/elevenlabs-light.svg /usr/share/omarchy/shell/plugins/agents/assets/
-omarchy-restart-shell
-```
+### Privacy & Network Disclosure
+
+- **Audio & Keyterms:** Microphone audio is streamed over TLS (`wss://api.elevenlabs.io` / `https://api.elevenlabs.io`) only while dictation is actively recording. Custom keyterms (`~/.config/omascribe/base.txt`, `.elevenlabs-keyterms`, and `auto_extract_project_terms`) are **opt-in**—no project terms are sent unless you enable or populate them.
+- **Usage Refresh:** When `ux.refresh_usage = true` (default), the daemon polls `GET https://api.elevenlabs.io/v1/user/subscription` every 15 minutes and after dictation to update `~/.local/state/omarchy/agents/usage/elevenlabs.json`. Set `refresh_usage = false` in `~/.config/omascribe/config.toml` to disable background polling.
+- **Local Window Inspection:** Active Hyprland window CWD/title inspection stays strictly local (used for the HUD project chip and local keyterm file lookup).
 
 ## Shortcuts
 
@@ -100,11 +102,14 @@ See [config.example.toml](config.example.toml) for every option.
 
 ## Development
 
+Keep the dev virtualenv outside the plugin directory so `omarchy plugin validate` never sees symlinks inside the plugin folder:
+
 ```bash
-uv run --project helper ruff check --config helper/ruff.toml helper tests
-uv run --project helper pytest -c helper/pyproject.toml tests/helper
+UV_PROJECT_ENVIRONMENT=/tmp/omascribe-dev-venv uv run --project helper ruff check --config helper/ruff.toml helper tests
+UV_PROJECT_ENVIRONMENT=/tmp/omascribe-dev-venv uv run --project helper pytest -c helper/pyproject.toml tests/helper
 node --test "tests/js/*.test.mjs"
 scripts/qmllint.sh
+omarchy plugin validate .
 ```
 
 MIT licensed.

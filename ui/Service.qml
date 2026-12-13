@@ -55,10 +55,37 @@ Item {
     old.destroy()
   }
 
+  function makeIdleFrame() {
+    return {
+      t: "frame",
+      v: 1,
+      phase: "idle",
+      shown: false,
+      mode: "streaming",
+      model: "scribe_v3_live",
+      elapsed_ms: 0,
+      fallback: false,
+      pasted: false,
+      chip: "",
+      chip_code: "",
+      fallback_model: "",
+      audio: { rms_db: -60.0, peak: 0.0, env: 0.0, vad: false, bands: [0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07] },
+      transcript: { committed: "", partial: "" },
+      error: "",
+      error_code: "",
+      audio_saved: false
+    }
+  }
+
   function attemptFailed() {
     if (!attemptOpen && !connected) return
     attemptOpen = false
     connected = false
+    if (latestFrame && latestFrame.shown === true) {
+      const idle = makeIdleFrame()
+      latestFrame = idle
+      frameReceived(idle)
+    }
     failures = failures + 1
     reconnect.interval = Backoff.delay(failures)
     reconnect.restart()

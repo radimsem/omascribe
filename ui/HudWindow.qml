@@ -22,12 +22,41 @@ Item {
   property string phase: "idle"
   property string mode: "streaming"
   property string chip: ""
+  property string chipCode: ""
+  property string fallbackModel: ""
   property string errorText: ""
+  property string errorCode: ""
+  property bool audioSaved: false
   property bool fallback: false
   property bool pasted: false
   property bool vad: false
   property real env: 0
   property var rawBands: [0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07, 0.07]
+
+  Commons.Translations {
+    id: strings
+    directory: Qt.resolvedUrl("i18n")
+  }
+
+  readonly property string displayChip: {
+    if (chipCode === "finalizing") return strings.t("chip.finalizing")
+    if (chipCode === "pasted") return strings.t("chip.pasted")
+    if (chipCode === "cancelled") return strings.t("chip.cancelled")
+    if (chipCode === "paused") return strings.t("chip.paused")
+    if (chipCode === "fallback") return strings.t("chip.fallback").arg(fallbackModel !== "" ? fallbackModel : "Hex")
+    return chip
+  }
+
+  readonly property string displayError: {
+    if (errorCode !== "") {
+      const key = "error." + errorCode
+      let base = strings.t(key)
+      if (base === key) base = strings.t("error.network")
+      return audioSaved ? strings.t("error.saved_suffix").arg(base) : base
+    }
+    if (errorText !== "") return errorText
+    return strings.t("error.network")
+  }
 
   // Smoothed 3-group levels [low, mid, high]
   property var smoothedGroups: [0, 0, 0]
@@ -161,7 +190,11 @@ Item {
 
     mode = String(f.mode || "streaming")
     chip = String(f.chip || "")
+    chipCode = String(f.chip_code || "")
+    fallbackModel = String(f.fallback_model || "")
     errorText = String(f.error || "")
+    errorCode = String(f.error_code || "")
+    audioSaved = f.audio_saved === true
     fallback = f.fallback === true
     pasted = f.pasted === true
 
@@ -459,7 +492,7 @@ Item {
               visible: root.isErr
               anchors.verticalCenter: parent.verticalCenter
               textFormat: Text.PlainText
-              text: root.errorText !== "" ? root.errorText : "ElevenLabs unreachable. Audio saved, run retry-last."
+              text: root.displayError
               font.family: Style.font.family
               font.pixelSize: 12
               color: Commons.Color.urgent
@@ -470,7 +503,7 @@ Item {
             // Right-hand status/context chip
             Rectangle {
               id: chipBox
-              visible: !root.isErr && root.chip !== ""
+              visible: !root.isErr && root.displayChip !== ""
               anchors.verticalCenter: parent.verticalCenter
               height: chipLabel.implicitHeight + 4
               width: chipLabel.implicitWidth + 16
@@ -485,7 +518,7 @@ Item {
                 id: chipLabel
                 anchors.centerIn: parent
                 textFormat: Text.PlainText
-                text: root.chip
+                text: root.displayChip
                 font.family: Style.font.family
                 font.pixelSize: 11
                 lineHeight: 16
