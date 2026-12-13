@@ -6,8 +6,16 @@ import asyncio
 import json
 from typing import Any
 
+import pytest
 from omascribed.config import DEFAULT_CONFIG, deep_merge
-from omascribed.elevenlabs import RealtimeScribeSession, build_multipart_body, build_realtime_url
+from omascribed.elevenlabs import (
+    ElevenLabsError,
+    RealtimeScribeSession,
+    build_multipart_body,
+    build_realtime_url,
+    transcribe_batch_file,
+    validate_elevenlabs_endpoint,
+)
 
 
 class FakeWebSocket:
@@ -197,3 +205,49 @@ async def test_realtime_session_close_during_connect_prevents_socket_leak() -> N
     await start_task
     assert fake_ws.closed is True
     assert sess.connected is False
+
+
+def test_validate_elevenlabs_endpoint_enforces_tls_and_host(tmp_path: Any) -> None:
+    assert (
+        validate_elevenlabs_endpoint(
+            "https://api.elevenlabs.io/v1/speech-to-text",
+            allowed_schemes=("https",),
+        )
+        == "https://api.elevenlabs.io/v1/speech-to-text"
+    )
+    assert (
+        validate_elevenlabs_endpoint(
+            "wss://api.eu.residency.elevenlabs.io/v1/speech-to-text/realtime",
+            allowed_schemes=("wss",),
+        )
+        == "wss://api.eu.residency.elevenlabs.io/v1/speech-to-text/realtime"
+    )
+
+    for bad_url in (
+        "http://api.elevenlabs.io/v1/speech-to-text",
+        "https://evil.example.com/v1/speech-to-text",
+        "https://api.elevenlabs.io.evil.com/v1/speech-to-text",
+        "https://user:pass@api.elevenlabs.io/v1/speech-to-text",
+    ):
+        with pytest.raises(ElevenLabsError):
+            validate_elevenlabs_endpoint(bad_url, allowed_schemes=("https",))
+
+    # Batch upload refuses untrusted endpoint before making any network request
+    wav = tmp_path / "sample.wav"
+    wav.write_bytes(b"RIFF")
+    bad_cfg = deep_merge(
+        DEFAULT_CONFIG,
+        {
+            "api": {"batch_endpoint": "http://api.elevenlabs.io/v1/speech-to-text"},
+            "audio": {"encode_opus": False},
+        },
+    )
+    with pytest.raises(ElevenLabsError):
+        transcribe_batch_file(bad_cfg, wav, [], api_key="test-key")
+
+    bad_rt_cfg = deep_merge(
+        DEFAULT_CONFIG,
+        {"api": {"realtime_endpoint": "ws://api.elevenlabs.io/v1/speech-to-text/realtime"}},
+    )
+    with pytest.raises(ElevenLabsError):
+        build_realtime_url(bad_rt_cfg)

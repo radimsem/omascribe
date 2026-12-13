@@ -47,9 +47,33 @@ def classify_error_kind(exc: BaseException | str) -> str:
     return "network"
 
 
+def validate_elevenlabs_endpoint(url: str, *, allowed_schemes: tuple[str, ...]) -> str:
+    """Enforce TLS and an ElevenLabs-owned host before sending audio or credentials."""
+    parsed = urllib.parse.urlsplit(url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme not in allowed_schemes:
+        expected = "/".join(allowed_schemes)
+        raise ElevenLabsError(
+            f"Refusing non-TLS ElevenLabs endpoint (expected {expected}): {url}",
+            kind="network",
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ElevenLabsError("Refusing ElevenLabs endpoint with embedded credentials", kind="network")
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host != "api.elevenlabs.io" and not host.endswith(".elevenlabs.io"):
+        raise ElevenLabsError(
+            f"Refusing untrusted ElevenLabs endpoint host: {host or '(empty)'}",
+            kind="network",
+        )
+    return url.strip()
+
+
 def build_realtime_url(cfg: dict[str, Any]) -> str:
     api = cfg["api"]
-    base = str(api.get("realtime_endpoint", "wss://api.elevenlabs.io/v1/speech-to-text/realtime"))
+    base = validate_elevenlabs_endpoint(
+        str(api.get("realtime_endpoint", "wss://api.elevenlabs.io/v1/speech-to-text/realtime")),
+        allowed_schemes=("wss",),
+    )
     model_id = str(api.get("realtime_model_id", "scribe_v3_live"))
     commit_strategy = str(api.get("commit_strategy", "manual")).strip().lower()
     if commit_strategy not in ("manual", "vad", "turn_prediction"):
@@ -168,8 +192,12 @@ def transcribe_batch_file(
             mime_type,
             audio_bytes,
         )
-        req = urllib.request.Request(
+        endpoint = validate_elevenlabs_endpoint(
             str(api_cfg.get("batch_endpoint", "https://api.elevenlabs.io/v1/speech-to-text")),
+            allowed_schemes=("https",),
+        )
+        req = urllib.request.Request(
+            endpoint,
             data=body,
             method="POST",
             headers={
