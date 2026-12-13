@@ -39,8 +39,6 @@ cmd_setup() {
   echo "Syncing Python helper environment in $VENV_DIR..."
   UV_PROJECT_ENVIRONMENT="$VENV_DIR" uv sync --project "$REPO_DIR/helper" --no-dev
 
-  # Migrate existing omarchy-elevenlabs config/keyterms if present and omascribe config doesn't exist yet
-  local legacy_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-elevenlabs"
   if [[ ! -f "$CFG_DIR/config.toml" ]]; then
     cp "$REPO_DIR/config.example.toml" "$CFG_DIR/config.toml"
   fi
@@ -48,19 +46,7 @@ cmd_setup() {
     cp "$REPO_DIR/shortcuts.example.lua" "$CFG_DIR/shortcuts.lua"
   fi
   if [[ ! -f "$CFG_DIR/base.txt" ]]; then
-    if [[ -f "$legacy_cfg/base.txt" ]]; then
-      cp "$legacy_cfg/base.txt" "$CFG_DIR/base.txt"
-    else
-      cp "$REPO_DIR/base.example.txt" "$CFG_DIR/base.txt"
-    fi
-  fi
-  if [[ -d "$legacy_cfg/projects" ]]; then
-    for proj_file in "$legacy_cfg/projects"/*.txt; do
-      [[ -f "$proj_file" ]] || continue
-      local base
-      base=$(basename "$proj_file")
-      [[ -f "$CFG_DIR/projects/$base" ]] || cp "$proj_file" "$CFG_DIR/projects/$base"
-    done
+    cp "$REPO_DIR/base.example.txt" "$CFG_DIR/base.txt"
   fi
 
   # Install both `omascribe` (required by Omarchy's o.dictation_installed() check)
@@ -78,6 +64,21 @@ EOF
   systemctl --user enable --now omascribe.service
 
   echo "omascribe setup complete."
+
+  local has_key=false
+  if [[ -n "${ELEVENLABS_API_KEY:-}" ]]; then
+    has_key=true
+  elif command -v secret-tool >/dev/null 2>&1; then
+    if secret-tool lookup service elevenlabs account api-key >/dev/null 2>&1 \
+      || secret-tool lookup service elevenlabs account api >/dev/null 2>&1; then
+      has_key=true
+    fi
+  fi
+  if [[ "$has_key" != "true" ]]; then
+    echo ""
+    echo "Next step: store your ElevenLabs API key in GNOME Keyring:"
+    echo '  secret-tool store --label="ElevenLabs API key" service elevenlabs account api-key'
+  fi
 }
 
 cmd_uninstall() {

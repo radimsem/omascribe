@@ -7,7 +7,7 @@
 mode = "streaming"
 
 # When mode = "streaming", set batch_polish = true to also run a fast batch scribe_v3
-# pass on release (enables explicit secondary_language_codes + no_verbatim cleanup).
+# pass on release (higher single-pass accuracy, adds ~0.5-1.5s latency on stop).
 batch_polish = false
 
 realtime_endpoint = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
@@ -16,13 +16,22 @@ realtime_model_id = "scribe_v3_live"
 batch_endpoint = "https://api.elevenlabs.io/v1/speech-to-text"
 batch_model_id = "scribe_v3"
 
-# Primary language for batch mode ("eng", "ces", or "auto").
-# In streaming mode, leave realtime_language_code = "" for native mid-sentence code-switching.
-language_code = "eng"
-secondary_language_codes = ["ces"]
+# Primary language ("auto", "eng", "ces", "deu", "fra", "spa", etc. — ISO-639-1 or ISO-639-3).
+# Leave "auto" for out-of-the-box multilingual detection, or pin a primary language plus
+# optional secondary_language_codes for tighter bilingual accuracy on scribe_v3 / scribe_v3_live:
+#   language_code = "eng"
+#   secondary_language_codes = ["ces"]
+language_code = "auto"
+secondary_language_codes = []
+# In streaming mode, realtime_language_code inherits language_code when empty.
+# Set realtime_language_code = "auto" to force unconstrained detection in streaming only.
 realtime_language_code = ""
 
-# Batch cleanup flags
+# Realtime commit strategy: "manual" (commit only on stop/pause — avoids mid-pause
+# splits and trailing silence hallucinations), "vad", or "turn_prediction".
+commit_strategy = "manual"
+
+# Cleanup & request flags
 no_verbatim = true
 tag_audio_events = false
 timestamps_granularity = "none"
@@ -41,16 +50,19 @@ min_duration_ms = 250
 encode_opus = true
 # RMS dBFS threshold for voice activity detection (HUD breathing vs live wave)
 vad_threshold_db = -42.0
+# Extra audio drain window (ms) on stop/pause so final syllables aren't clipped
+tail_drain_ms = 200
 
 [keyterms]
-# Keep <= 100 to stay below ElevenLabs' 20s minimum billing floor per request
+# Keyterm prompting biases Scribe toward domain/project vocabulary (opt-in; ElevenLabs
+# applies a small add-on/billing floor when keyterms are sent). Keep total <= 100.
 max_terms = 100
-project_roots = [
-  "~/personal/projects",
-  "~/personal/work",
-  "~/personal/learn",
-  "~/personal/university",
-]
+# Automatically extract distinctive identifiers from the focused repo's README/AGENTS/manifests (cached)
+auto_extract_project_terms = false
+auto_extract_max_terms = 35
+# Optional parent directories to scan for project names; git repositories are detected automatically.
+# Example: project_roots = ["~/projects", "~/work"]
+project_roots = []
 
 [ux]
 # Keep the N most recent failed recordings in ~/.local/state/omascribe/failed-audio/
