@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
 from typing import Any
 
 from omascribed.audio import VoiceAnalyzer
-from omascribed.config import DEFAULT_CONFIG
+from omascribed.config import DEFAULT_CONFIG, deep_merge
 from omascribed.daemon import ActiveSession, OmascribeDaemon
 
 
@@ -102,3 +103,48 @@ async def test_pause_commits_prefix_and_stops_capture(tmp_path: Path) -> None:
     assert daemon.active_marker_path.exists()
     assert daemon._last_frame["phase"] == "paused"
     assert daemon._last_frame["chip"] == "Paused · Alt+P"
+
+
+async def test_stop_drains_tail_audio_before_stopping_capture(tmp_path: Path) -> None:
+    class StreamingCapture(DummyCapture):
+        def __init__(self) -> None:
+            super().__init__()
+            self.chunks_served = 0
+
+        async def read_chunk(self) -> bytes:
+            await asyncio.sleep(0.015)
+            self.chunks_served += 1
+            return b"\x00\x10" * 512
+
+    class RecordingRealtime(DummyRealtime):
+        def __init__(self) -> None:
+            super().__init__("final word captured")
+            self.received_chunks = 0
+
+        async def send_pcm(self, pcm_bytes: bytes, *, has_speech: bool = True) -> None:
+            self.received_chunks += 1
+
+    daemon = OmascribeDaemon(rdir=tmp_path)
+    cfg = deep_merge(DEFAULT_CONFIG, {"audio": {"tail_drain_ms": 60, "min_duration_ms": 10}})
+    cap = StreamingCapture()
+    rt = RecordingRealtime()
+    sess = ActiveSession(
+        cfg=cfg,
+        mode="streaming",
+        project_name="omascribe",
+        keyterms=[],
+        chip="omascribe · EN/CS",
+        started_monotonic=time.monotonic(),
+        capture=cap,  # type: ignore[arg-type]
+        analyzer=VoiceAnalyzer(),
+        realtime=rt,  # type: ignore[arg-type]
+    )
+    daemon._session = sess
+    daemon._phase = "listening"
+    sess.pump_task = asyncio.create_task(daemon._audio_pump(sess))
+
+    resp = await daemon.stop_dictation(print_only=True)
+    assert resp["ok"] is True
+    assert resp["text"] == "final word captured"
+    assert cap.stopped is True
+    assert rt.received_chunks >= 2

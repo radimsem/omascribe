@@ -34,30 +34,29 @@ DEMO_WORDS: list[tuple[str, int, str | None]] = [
     ("you", 430, None),
     ("check", 640, None),
     ("the", 900, None),
-    ("cash", 1080, None),
-    ("flow", 1330, None),
-    ("forecast", 1620, None),
-    ("in", 2080, None),
-    ("FlowChart", 2260, "flow chart"),
-    ("and", 3050, None),
-    ("verify", 3260, None),
-    ("faktury", 3900, "fakturi"),
-    ("po", 4420, None),
-    ("splatnosti", 4620, "splatnost"),
-    ("against", 5500, None),
-    ("Caflou?", 5950, "Kaflu"),
-    ("Then", 6900, None),
-    ("draft", 7150, None),
-    ("a", 7420, None),
-    ("short", 7560, None),
-    ("reminder", 7850, None),
-    ("for", 8350, None),
-    ("the", 8520, None),
-    ("three", 8700, None),
-    ("overdue", 9000, None),
-    ("ones.", 9480, None),
+    ("WebSocket", 1080, "web socket"),
+    ("handshake", 1450, None),
+    ("in", 1850, None),
+    ("omascribe", 2050, "alma scribe"),
+    ("and", 2750, None),
+    ("verify", 2960, None),
+    ("the", 3350, None),
+    ("keyterm", 3550, "key term"),
+    ("cache", 4050, None),
+    ("against", 4550, None),
+    ("Quickshell?", 5000, "quick shell"),
+    ("Then", 5900, None),
+    ("open", 6150, None),
+    ("a", 6420, None),
+    ("short", 6560, None),
+    ("pull", 6850, None),
+    ("request", 7150, None),
+    ("for", 7550, None),
+    ("the", 7720, None),
+    ("three", 7900, None),
+    ("cleanups.", 8200, None),
 ]
-DEMO_COMMITS: list[tuple[int, int]] = [(2750, 8), (3850, 11), (5350, 14), (6750, 16), (8300, 21), (10200, 26)]
+DEMO_COMMITS: list[tuple[int, int]] = [(2650, 8), (3900, 12), (5650, 15), (7450, 21), (9200, 25)]
 
 
 @dataclass
@@ -78,6 +77,7 @@ class ActiveSession:
     partial: str = ""
     realtime_failed: bool = False
     paused: bool = False
+    draining: bool = False
     pause_started_monotonic: float = 0.0
     paused_total_secs: float = 0.0
 
@@ -261,14 +261,14 @@ class OmascribeDaemon:
 
     async def _audio_pump(self, sess: ActiveSession) -> None:
         try:
-            while self._session is sess:
+            while self._session is sess or sess.draining:
                 chunk = await sess.capture.read_chunk()
                 if not chunk:
                     break
                 sess.pcm_buffer.extend(chunk)
                 af = sess.analyzer.analyze_pcm16(chunk)
                 if sess.realtime and not sess.realtime_failed:
-                    await sess.realtime.send_pcm(chunk)
+                    await sess.realtime.send_pcm(chunk, has_speech=af.vad)
                 elapsed_ms = sess.elapsed_ms()
                 self._broadcast_frame(
                     {
@@ -346,6 +346,9 @@ class OmascribeDaemon:
                 return {"ok": True, "phase": self._phase}
 
             if not sess.paused:
+                tail_drain_ms = max(0, int(sess.cfg["audio"].get("tail_drain_ms", 200)))
+                if sess.pump_task and tail_drain_ms > 0:
+                    await asyncio.sleep(tail_drain_ms / 1000.0)
                 sess.paused = True
                 sess.pause_started_monotonic = time.monotonic()
                 await sess.capture.stop()
@@ -437,10 +440,16 @@ class OmascribeDaemon:
             if sess is None:
                 self._set_active_marker(False)
                 return {"ok": True, "text": "", "fallback": False}
+            tail_drain_ms = max(0, int(sess.cfg["audio"].get("tail_drain_ms", 200)))
+            if not sess.paused and sess.pump_task and tail_drain_ms > 0:
+                sess.draining = True
             self._session = None
             self._set_active_marker(False)
 
         if not sess.paused:
+            if sess.draining:
+                await asyncio.sleep(tail_drain_ms / 1000.0)
+                sess.draining = False
             await sess.capture.stop()
             if sess.pump_task:
                 sess.pump_task.cancel()
@@ -608,7 +617,7 @@ class OmascribeDaemon:
                         frame["phase"] = "paused"
                         frame["chip"] = "Paused · Alt+P"
                         frame["transcript"]["committed"] = (
-                            "Can you check the cash flow forecast in FlowChart?"
+                            "Can you check the WebSocket handshake in omascribe?"
                         )
                     elif state == "cancelled":
                         frame["phase"] = "cancelled"
@@ -619,23 +628,25 @@ class OmascribeDaemon:
                         frame["pasted"] = True
                         frame["chip"] = "Local · Parakeet v3"
                         frame["transcript"]["committed"] = (
-                            "Can you check the cash flow forecast in FlowChart?"
+                            "Can you check the WebSocket handshake in omascribe?"
                         )
                     elif state == "done":
                         frame["phase"] = "done"
                         frame["pasted"] = True
                         frame["chip"] = "Pasted"
                         frame["transcript"]["committed"] = (
-                            "Can you check the cash flow forecast in FlowChart?"
+                            "Can you check the WebSocket handshake in omascribe?"
                         )
                     elif state == "transcribing":
                         frame["phase"] = "transcribing"
                         frame["chip"] = "Finalizing"
-                        frame["transcript"]["committed"] = "Can you check the cash flow forecast in FlowChart"
-                        frame["transcript"]["partial"] = "and verify faktury po splatnosti"
+                        frame["transcript"]["committed"] = (
+                            "Can you check the WebSocket handshake in omascribe"
+                        )
+                        frame["transcript"]["partial"] = "and verify the keyterm cache"
                     else:
                         frame["phase"] = "listening"
-                        frame["chip"] = "flowchart · EN/CS"
+                        frame["chip"] = "omascribe · EN"
                     self._broadcast_frame(frame)
                     await asyncio.sleep(3.5)
                     self._broadcast_frame(self._make_idle_frame())
@@ -658,7 +669,7 @@ class OmascribeDaemon:
                                 "elapsed_ms": elapsed_ms,
                                 "fallback": False,
                                 "pasted": False,
-                                "chip": "flowchart · EN/CS",
+                                "chip": "omascribe · EN",
                                 "audio": {
                                     "rms_db": -55.0,
                                     "peak": 0.05,
@@ -705,7 +716,7 @@ class OmascribeDaemon:
                                 "elapsed_ms": elapsed_ms,
                                 "fallback": False,
                                 "pasted": False,
-                                "chip": "flowchart · EN/CS",
+                                "chip": "omascribe · EN",
                                 "audio": {
                                     "rms_db": -22.0,
                                     "peak": 0.7,

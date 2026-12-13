@@ -28,15 +28,26 @@ log = logging.getLogger(__name__)
 def build_realtime_url(cfg: dict[str, Any]) -> str:
     api = cfg["api"]
     base = str(api.get("realtime_endpoint", "wss://api.elevenlabs.io/v1/speech-to-text/realtime"))
+    model_id = str(api.get("realtime_model_id", "scribe_v3_live"))
+    commit_strategy = str(api.get("commit_strategy", "manual")).strip().lower()
+    if commit_strategy not in ("manual", "vad", "turn_prediction"):
+        commit_strategy = "manual"
     params: list[tuple[str, str]] = [
-        ("model_id", str(api.get("realtime_model_id", "scribe_v3_live"))),
+        ("model_id", model_id),
         ("audio_format", "pcm_16000"),
-        ("commit_strategy", "vad"),
+        ("commit_strategy", commit_strategy),
         ("no_verbatim", "true" if api.get("no_verbatim", True) else "false"),
     ]
     rt_lang = str(api.get("realtime_language_code") or "").strip()
+    if not rt_lang:
+        rt_lang = str(api.get("language_code") or "").strip()
     if rt_lang and rt_lang.lower() != "auto":
         params.append(("language_code", rt_lang))
+        if model_id == "scribe_v3_live":
+            for sec in api.get("secondary_language_codes") or []:
+                sec_str = str(sec).strip()
+                if sec_str and sec_str.lower() != "auto" and sec_str != rt_lang:
+                    params.append(("secondary_languages", sec_str))
     query = urllib.parse.urlencode(params)
     sep = "&" if "?" in base else "?"
     return f"{base}{sep}{query}"
@@ -196,7 +207,20 @@ class RealtimeScribeSession:
         connect_fn: Any = websockets.connect,
     ) -> None:
         self.cfg = cfg
-        self.keyterms = list(keyterms)
+        model_id = str(cfg["api"].get("realtime_model_id", "scribe_v3_live"))
+        max_term_len = 20 if model_id == "scribe_v2_realtime" else 50
+        cleaned_terms: list[str] = []
+        seen_terms: set[str] = set()
+        for raw in keyterms:
+            term = str(raw).strip()
+            if not term or len(term) > max_term_len:
+                continue
+            key = term.casefold()
+            if key in seen_terms:
+                continue
+            seen_terms.add(key)
+            cleaned_terms.append(term)
+        self.keyterms = cleaned_terms
         self.on_update = on_update
         self._api_key = api_key
         self._connect_fn = connect_fn
@@ -204,7 +228,11 @@ class RealtimeScribeSession:
         self._recv_task: asyncio.Task[None] | None = None
         self._committed_parts: list[str] = []
         self._partial: str = ""
+        self._session_started = asyncio.Event()
         self._commit_event = asyncio.Event()
+        self._has_uncommitted_speech: bool = False
+        self.keyterms_accepted: int | None = None
+        self.keyterms_rejected_reason: str | None = None
         self._error: str | None = None
         self._sample_rate = int(cfg["audio"].get("sample_rate", 16000))
         self._send_buf = bytearray()
@@ -241,7 +269,12 @@ class RealtimeScribeSession:
             ),
             timeout=8.0,
         )
-        if self.keyterms:
+        self._recv_task = asyncio.create_task(self._recv_loop())
+        try:
+            await asyncio.wait_for(self._session_started.wait(), timeout=1.5)
+        except TimeoutError:
+            log.debug("Timed out waiting for session_started before sending keyterms")
+        if self.keyterms and self._ws and not self._error:
             await self._ws.send(
                 json.dumps(
                     {
@@ -250,11 +283,12 @@ class RealtimeScribeSession:
                     }
                 )
             )
-        self._recv_task = asyncio.create_task(self._recv_loop())
 
-    async def send_pcm(self, pcm_bytes: bytes) -> None:
+    async def send_pcm(self, pcm_bytes: bytes, *, has_speech: bool = True) -> None:
         if not self._ws or self._error:
             return
+        if has_speech:
+            self._has_uncommitted_speech = True
         self._send_buf.extend(pcm_bytes)
         if len(self._send_buf) < self._ws_chunk_bytes:
             return
@@ -282,10 +316,11 @@ class RealtimeScribeSession:
         try:
             tail = bytes(self._send_buf)
             self._send_buf.clear()
-            self._commit_event.clear()
-            await self._send_chunk(tail, commit=True)
-            wait_secs = float(self.cfg["api"].get("commit_wait_secs", 2.0))
-            if self._partial or tail:
+            should_commit = bool(self._partial or self._has_uncommitted_speech)
+            if should_commit:
+                self._commit_event.clear()
+                await self._send_chunk(tail, commit=True)
+                wait_secs = float(self.cfg["api"].get("commit_wait_secs", 2.0))
                 try:
                     await asyncio.wait_for(self._commit_event.wait(), timeout=wait_secs)
                 except TimeoutError:
@@ -323,7 +358,16 @@ class RealtimeScribeSession:
                 except json.JSONDecodeError:
                     continue
                 mtype = str(msg.get("message_type") or msg.get("type") or "")
-                if mtype == "partial_transcript":
+                if mtype == "session_started":
+                    self._session_started.set()
+                elif mtype == "keyterms_updated":
+                    self.keyterms_accepted = int(msg.get("keyterm_count", len(self.keyterms)))
+                    log.info("ElevenLabs realtime accepted %d keyterms", self.keyterms_accepted)
+                elif mtype == "keyterms_update_rejected":
+                    reason = str(msg.get("reason") or msg.get("error") or msg.get("message") or "unknown")
+                    self.keyterms_rejected_reason = reason
+                    log.warning("ElevenLabs realtime rejected keyterms update: %s", reason)
+                elif mtype == "partial_transcript":
                     text = str(msg.get("text") or "").strip()
                     if text != self._partial:
                         self._partial = text
@@ -334,6 +378,7 @@ class RealtimeScribeSession:
                     if text:
                         self._committed_parts.append(text)
                     self._partial = ""
+                    self._has_uncommitted_speech = False
                     self._commit_event.set()
                     if self.on_update:
                         self.on_update(self.committed_text, self.partial_text)

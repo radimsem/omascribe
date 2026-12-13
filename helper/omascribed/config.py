@@ -19,9 +19,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "realtime_model_id": "scribe_v3_live",
         "batch_endpoint": "https://api.elevenlabs.io/v1/speech-to-text",
         "batch_model_id": "scribe_v3",
-        "language_code": "eng",
-        "secondary_language_codes": ["ces"],
+        "language_code": "auto",
+        "secondary_language_codes": [],
         "realtime_language_code": "",
+        "commit_strategy": "manual",
         "no_verbatim": True,
         "tag_audio_events": False,
         "timestamps_granularity": "none",
@@ -38,15 +39,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "min_duration_ms": 250,
         "encode_opus": True,
         "vad_threshold_db": -42.0,
+        "tail_drain_ms": 200,
     },
     "keyterms": {
         "max_terms": 100,
-        "project_roots": [
-            "~/personal/projects",
-            "~/personal/work",
-            "~/personal/learn",
-            "~/personal/university",
-        ],
+        "auto_extract_project_terms": False,
+        "auto_extract_max_terms": 35,
+        "project_roots": [],
     },
     "ux": {
         "keep_failed_recordings": 20,
@@ -244,6 +243,382 @@ def detect_project(
     return None, None
 
 
+_GENERIC_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "app",
+        "apps",
+        "array",
+        "assets",
+        "bin",
+        "bool",
+        "boolean",
+        "build",
+        "check",
+        "checks",
+        "clean",
+        "cmd",
+        "code",
+        "common",
+        "components",
+        "config",
+        "configuration",
+        "const",
+        "core",
+        "data",
+        "default",
+        "defaults",
+        "demo",
+        "dev",
+        "dist",
+        "doc",
+        "docs",
+        "error",
+        "example",
+        "examples",
+        "export",
+        "false",
+        "feature",
+        "features",
+        "file",
+        "files",
+        "for",
+        "format",
+        "from",
+        "func",
+        "function",
+        "get",
+        "git",
+        "help",
+        "helper",
+        "helpers",
+        "hooks",
+        "http",
+        "https",
+        "import",
+        "index",
+        "info",
+        "init",
+        "install",
+        "internal",
+        "int",
+        "json",
+        "key",
+        "keys",
+        "lib",
+        "libs",
+        "license",
+        "lint",
+        "list",
+        "local",
+        "log",
+        "logs",
+        "main",
+        "make",
+        "mit",
+        "mode",
+        "model",
+        "models",
+        "module",
+        "modules",
+        "name",
+        "new",
+        "node",
+        "node_modules",
+        "none",
+        "note",
+        "null",
+        "number",
+        "object",
+        "optional",
+        "out",
+        "output",
+        "overview",
+        "package",
+        "packages",
+        "page",
+        "pages",
+        "path",
+        "pkg",
+        "prod",
+        "project",
+        "projects",
+        "public",
+        "readme",
+        "release",
+        "remote",
+        "repo",
+        "return",
+        "root",
+        "run",
+        "script",
+        "scripts",
+        "server",
+        "service",
+        "services",
+        "set",
+        "setup",
+        "shared",
+        "shortcuts",
+        "spec",
+        "src",
+        "start",
+        "state",
+        "static",
+        "status",
+        "stop",
+        "str",
+        "string",
+        "style",
+        "styles",
+        "target",
+        "temp",
+        "test",
+        "tests",
+        "text",
+        "the",
+        "this",
+        "tmp",
+        "todo",
+        "toml",
+        "tool",
+        "tools",
+        "true",
+        "type",
+        "types",
+        "ui",
+        "update",
+        "usage",
+        "use",
+        "user",
+        "util",
+        "utils",
+        "value",
+        "var",
+        "vendor",
+        "version",
+        "view",
+        "views",
+        "warning",
+        "with",
+        "work",
+        "yaml",
+        "yml",
+    }
+)
+
+_BACKTICK_TOKEN_RE = re.compile(r"`([A-Za-z][A-Za-z0-9_.-]{1,39})`")
+_CAMEL_OR_ACRONYM_RE = re.compile(
+    r"\b(?:[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[a-z]+[A-Z][A-Za-z0-9]*|[A-Z]{3,}[0-9]*)\b"
+)
+_VALID_TERM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{1,49}$")
+
+
+_FILE_EXT_SUFFIXES = (
+    ".py",
+    ".js",
+    ".mjs",
+    ".ts",
+    ".tsx",
+    ".jsx",
+    ".json",
+    ".toml",
+    ".yaml",
+    ".yml",
+    ".md",
+    ".txt",
+    ".sh",
+    ".lua",
+    ".qml",
+    ".css",
+    ".html",
+    ".svg",
+    ".png",
+    ".wav",
+    ".ogg",
+    ".lock",
+)
+_NOISE_TOKENS = frozenset({"uh", "um", "uhm", "ehm", "erm", "hmm", "hm", "mm", "pyproject"})
+
+
+def _clean_extracted_term(raw: str) -> str | None:
+    term = raw.strip().strip("`'\".,:;()[]{}")
+    if len(term) < 2 or len(term) > 50:
+        return None
+    if term[-1] in "-_.":
+        return None
+    if len(term) == 2 and term.islower():
+        return None
+    lower = term.casefold()
+    if lower in _GENERIC_STOPWORDS or lower in _NOISE_TOKENS:
+        return None
+    if lower.endswith(_FILE_EXT_SUFFIXES):
+        return None
+    if not _VALID_TERM_RE.match(term):
+        return None
+    if not any(ch.isalpha() for ch in term):
+        return None
+    return term
+
+
+def _project_fingerprint(project_dir: Path) -> dict[str, list[int]]:
+    fp: dict[str, list[int]] = {}
+    candidates = [
+        project_dir,
+        project_dir / "package.json",
+        project_dir / "pyproject.toml",
+        project_dir / "Cargo.toml",
+        project_dir / "AGENTS.md",
+        project_dir / "CLAUDE.md",
+        project_dir / "README.md",
+    ]
+    for path in candidates:
+        try:
+            st = path.stat()
+            rel = "." if path == project_dir else path.name
+            fp[rel] = [st.st_mtime_ns, st.st_size]
+        except OSError:
+            continue
+    return fp
+
+
+def _extract_terms_from_project_dir(project_dir: Path, max_terms: int) -> list[str]:
+    if max_terms <= 0 or not project_dir.is_dir():
+        return []
+
+    raw_candidates: list[str] = [project_dir.name]
+
+    # 1. Manifests (package.json, pyproject.toml, Cargo.toml)
+    pkg_json = project_dir / "package.json"
+    if pkg_json.is_file():
+        try:
+            data = json.loads(pkg_json.read_text(encoding="utf-8", errors="ignore")[:65536])
+            if isinstance(data, dict):
+                name = str(data.get("name") or "").split("/")[-1]
+                if name:
+                    raw_candidates.append(name)
+                for dep_section in ("dependencies", "devDependencies"):
+                    deps = data.get(dep_section)
+                    if isinstance(deps, dict):
+                        for dep in list(deps.keys())[:25]:
+                            dep_name = str(dep).split("/")[-1]
+                            raw_candidates.append(dep_name)
+        except Exception:
+            pass
+
+    for toml_name in ("pyproject.toml", "Cargo.toml"):
+        toml_path = project_dir / toml_name
+        if toml_path.is_file():
+            try:
+                data = tomllib.loads(toml_path.read_text(encoding="utf-8", errors="ignore")[:65536])
+                proj = data.get("project") or data.get("package")
+                if isinstance(proj, dict):
+                    if proj.get("name"):
+                        raw_candidates.append(str(proj["name"]))
+                    scripts = proj.get("scripts")
+                    if isinstance(scripts, dict):
+                        raw_candidates.extend(str(k) for k in list(scripts.keys())[:10])
+                bins = data.get("bin")
+                if isinstance(bins, list):
+                    for entry in bins[:10]:
+                        if isinstance(entry, dict) and entry.get("name"):
+                            raw_candidates.append(str(entry["name"]))
+            except Exception:
+                pass
+
+    # 2. Top-level & shallow source directory/module names
+    try:
+        for entry in sorted(project_dir.iterdir(), key=lambda p: p.name):
+            if entry.name.startswith("."):
+                continue
+            if entry.is_dir():
+                raw_candidates.append(entry.name)
+                if entry.name in ("src", "lib", "app", "packages", "helper"):
+                    try:
+                        for sub in sorted(entry.iterdir(), key=lambda p: p.name)[:20]:
+                            if not sub.name.startswith("."):
+                                raw_candidates.append(sub.stem if sub.is_file() else sub.name)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+    # 3. Docs (AGENTS.md, CLAUDE.md, README.md): backticked identifiers & CamelCase/acronyms
+    for doc_name in ("AGENTS.md", "CLAUDE.md", "README.md"):
+        doc_path = project_dir / doc_name
+        if not doc_path.is_file():
+            continue
+        try:
+            text = doc_path.read_text(encoding="utf-8", errors="ignore")[:65536]
+        except OSError:
+            continue
+        for match in _BACKTICK_TOKEN_RE.findall(text):
+            if "/" not in match and not match.startswith("-"):
+                raw_candidates.append(match)
+        for match in _CAMEL_OR_ACRONYM_RE.findall(text):
+            raw_candidates.append(match)
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        term = _clean_extracted_term(raw)
+        if not term:
+            continue
+        key = term.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(term)
+        if len(result) >= max_terms:
+            break
+    return result
+
+
+def extract_project_keyterms(
+    project_dir: Path | None,
+    *,
+    max_terms: int = 35,
+    cache_dir: Path | None = None,
+) -> list[str]:
+    """Extract distinctive keyterms from a project repo, cached by file mtimes."""
+    if project_dir is None or max_terms <= 0 or not project_dir.is_dir():
+        return []
+
+    resolved = project_dir.resolve()
+    cache_key = str(resolved)
+    fp = _project_fingerprint(resolved)
+    cdir = cache_dir or state_dir()
+    cache_path = cdir / "project-keyterms-cache.json"
+
+    cache_data: dict[str, Any] = {}
+    if cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cache_data = loaded
+                entry = cache_data.get(cache_key)
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("fp") == fp
+                    and entry.get("max_terms") == max_terms
+                    and isinstance(entry.get("terms"), list)
+                ):
+                    return [str(t) for t in entry["terms"][:max_terms]]
+        except Exception:
+            cache_data = {}
+
+    terms = _extract_terms_from_project_dir(resolved, max_terms)
+    cache_data[cache_key] = {"fp": fp, "max_terms": max_terms, "terms": terms}
+    try:
+        ensure_private_dir(cdir)
+        cache_path.write_text(json.dumps(cache_data, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    return terms
+
+
 def _read_term_file(path: Path) -> list[str]:
     if not path.is_file():
         return []
@@ -265,10 +640,12 @@ def resolve_keyterms(
     project_name: str | None = None,
     project_dir: Path | None = None,
     cfg_dir: Path | None = None,
+    cache_dir: Path | None = None,
 ) -> tuple[str | None, list[str]]:
-    """Merge per-project keyterms (priority) + base.txt, capped at max_terms (<=100)."""
+    """Merge per-project keyterms (manual + cached auto-extracted) + base.txt, capped at max_terms."""
     base_dir = cfg_dir or config_dir()
-    max_terms = max(0, int(cfg["keyterms"].get("max_terms", 100)))
+    kt_cfg = cfg["keyterms"]
+    max_terms = max(0, int(kt_cfg.get("max_terms", 100)))
     if max_terms == 0:
         return project_name, []
 
@@ -280,6 +657,9 @@ def resolve_keyterms(
         base_proj = project_name.split("-")[0]
         if base_proj and base_proj != project_name:
             ordered.extend(_read_term_file(base_dir / "projects" / f"{base_proj}.txt"))
+    if project_dir is not None and bool(kt_cfg.get("auto_extract_project_terms", True)):
+        auto_cap = max(0, int(kt_cfg.get("auto_extract_max_terms", 35)))
+        ordered.extend(extract_project_keyterms(project_dir, max_terms=auto_cap, cache_dir=cache_dir))
     ordered.extend(_read_term_file(base_dir / "base.txt"))
 
     deduped: list[str] = []

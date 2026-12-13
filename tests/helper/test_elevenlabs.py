@@ -6,7 +6,7 @@ import asyncio
 import json
 from typing import Any
 
-from omascribed.config import DEFAULT_CONFIG
+from omascribed.config import DEFAULT_CONFIG, deep_merge
 from omascribed.elevenlabs import RealtimeScribeSession, build_multipart_body, build_realtime_url
 
 
@@ -36,8 +36,32 @@ def test_build_realtime_url_includes_scribe_v3_live_and_pcm16k() -> None:
     url = build_realtime_url(DEFAULT_CONFIG)
     assert "model_id=scribe_v3_live" in url
     assert "audio_format=pcm_16000" in url
-    assert "commit_strategy=vad" in url
+    assert "commit_strategy=manual" in url
     assert "no_verbatim=true" in url
+    # General default is auto-detect (no language_code / secondary_languages forced)
+    assert "language_code=" not in url
+    assert "secondary_languages=" not in url
+
+
+def test_build_realtime_url_inherits_primary_language_and_respects_auto() -> None:
+    bilingual_cfg = deep_merge(
+        DEFAULT_CONFIG,
+        {
+            "api": {
+                "language_code": "eng",
+                "secondary_language_codes": ["ces"],
+                "realtime_language_code": "",
+            }
+        },
+    )
+    inherited_url = build_realtime_url(bilingual_cfg)
+    assert "language_code=eng" in inherited_url
+    assert "secondary_languages=ces" in inherited_url
+
+    auto_cfg = deep_merge(bilingual_cfg, {"api": {"realtime_language_code": "auto"}})
+    auto_url = build_realtime_url(auto_cfg)
+    assert "language_code=" not in auto_url
+    assert "secondary_languages=" not in auto_url
 
 
 def test_build_multipart_body_repeats_secondary_language_and_keyterms() -> None:
@@ -64,6 +88,7 @@ async def test_realtime_session_streams_updates_and_commits() -> None:
     fake_ws = FakeWebSocket(
         [
             {"message_type": "session_started"},
+            {"message_type": "keyterms_updated", "keyterm_count": 2},
             {"message_type": "partial_transcript", "text": "check flow chart"},
             {"message_type": "committed_transcript", "text": "check FlowChart"},
         ]
@@ -82,13 +107,42 @@ async def test_realtime_session_streams_updates_and_commits() -> None:
         connect_fn=fake_connect,
     )
     await sess.start()
-    await sess.send_pcm(b"\x00\x01" * 2048)
+    await sess.send_pcm(b"\x00\x01" * 2048, has_speech=True)
     await asyncio.sleep(0.02)
     final = await sess.finish()
 
     assert final == "check FlowChart"
+    assert sess.keyterms_accepted == 2
+    assert sess.keyterms_rejected_reason is None
     assert fake_ws.sent[0]["message_type"] == "update_keyterms"
     assert fake_ws.sent[0]["keyterms"] == ["FlowChart", "Caflou"]
     assert any(m.get("message_type") == "input_audio_chunk" and "audio_base_64" in m for m in fake_ws.sent)
-    assert any(m.get("commit") is True for m in fake_ws.sent)
     assert seen[-1] == ("check FlowChart", "")
+
+
+async def test_realtime_session_skips_commit_on_silent_tail_and_logs_rejection() -> None:
+    fake_ws = FakeWebSocket(
+        [
+            {"message_type": "session_started"},
+            {"message_type": "keyterms_update_rejected", "reason": "too_many_terms"},
+        ]
+    )
+
+    async def fake_connect(url: str, **kwargs: Any) -> FakeWebSocket:
+        return fake_ws
+
+    sess = RealtimeScribeSession(
+        DEFAULT_CONFIG,
+        ["skill"],
+        api_key="test-key",
+        connect_fn=fake_connect,
+    )
+    await sess.start()
+    # Only silence sent (has_speech=False) -> finish() must not force a commit=True
+    await sess.send_pcm(b"\x00\x00" * 512, has_speech=False)
+    await asyncio.sleep(0.02)
+    final = await sess.finish()
+
+    assert final == ""
+    assert sess.keyterms_rejected_reason == "too_many_terms"
+    assert not any(m.get("commit") is True for m in fake_ws.sent)

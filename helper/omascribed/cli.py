@@ -116,12 +116,25 @@ def cmd_retry_last(*, print_only: bool) -> int:
     return rc
 
 
+def _find_project_dir(cfg: dict[str, Any], project: str) -> Path | None:
+    for root_raw in cfg["keyterms"].get("project_roots", []):
+        candidate = Path(root_raw).expanduser() / project
+        if candidate.is_dir():
+            return candidate
+    cwd = Path.cwd()
+    if cwd.name == project:
+        return cwd
+    return None
+
+
 def cmd_keyterms(project: str | None) -> int:
     cfg = load_config()
-    proj_name, proj_dir = (project, None) if project else detect_project(cfg)
+    proj_name, proj_dir = (project, _find_project_dir(cfg, project)) if project else detect_project(cfg)
     resolved_project, terms = resolve_keyterms(cfg, proj_name, proj_dir)
     max_terms = int(cfg["keyterms"].get("max_terms", 100))
     print(f"project: {resolved_project or '(none)'}")
+    if proj_dir:
+        print(f"dir:     {proj_dir}")
     print(f"count:   {len(terms)} / {max_terms}")
     for term in terms:
         print(f"  - {term}")
